@@ -1565,6 +1565,8 @@ class ZbcModel:
                 assert sc.id == i, (sc.id, i)
                 r = REC["zbc_actscope"]()
                 r.kind, r.parent, r.node = kinds.index(sc.kind), opt(sc.parent), sc.node
+                sel = getattr(sc, "select", None)
+                r.select = 0 if sel is None else sel + 1
                 add("scope", r)
             a.site0, a.n_sites = cnt["site"], len(tree.sites)
             for i, x in enumerate(tree.sites):
@@ -1798,7 +1800,8 @@ class ZbcModel:
                         for k in cons[c.con0:c.con0 + c.n_cons]]))
             tree = SC.ScActionTree(
                 root=strings[a.root], type_qname=strings[a.type], size=a.size, nodes=tnodes,
-                scopes=[SC.ScActivityScope(id=i, kind=kinds[r.kind], parent=opt(r.parent), node=r.node)
+                scopes=[SC.ScActivityScope(id=i, kind=kinds[r.kind], parent=opt(r.parent), node=r.node,
+                                           select=r.select - 1 if r.select else None)
                         for i, r in enumerate(scopes[a.scope0:a.scope0 + a.n_scopes])],
                 sites=[SC.ScTraversalSite(id=i, owner=r.owner, target=r.target, scope=r.scope)
                        for i, r in enumerate(sites[a.site0:a.site0 + a.n_sites])],

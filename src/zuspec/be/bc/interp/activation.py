@@ -1879,26 +1879,219 @@ class Activation:
         and for which no action can be inferred (none is a candidate, or
         none can hold with it; 11.3.7: none inside an enclosing atomic
         block). The reason, or None when the branch may be chosen. Nothing
-        is turned on: the branch's own solves infer as usual."""
+        is turned on: the branch's own solves infer as usual. Bug 19: also
+        one whose constraints cannot hold (``_unsat_blocked``); bug 26: also
+        one whose choice leaves a select in a concurrent branch of an
+        enclosing parallel no branch it can take (``_starves``)."""
         t = self.t
         if t.tree.scopes[scope].kind != SC.ScopeKind.SELECT_BRANCH \
                 or faults.on("select-no-prune"):
             return None
-        # probed as if the block were entered (its constraints in force)
-        entered = [(sc, self.entered[sc]) for sc in [scope] + t.scope_nested[scope]]
-        fired = [(st, self.fired[st]) for st in t.scope_sites[scope]]
+        return self._branch_blocked(scope, seed, comp) or self._starves(scope, seed, comp)
+
+    def _branch_blocked(self, scope: int, seed: int, comp) -> Optional[str]:
+        """``select_blocked`` without the lookahead over sibling selects
+        (bug 26), probed as if the block were entered (its constraints in
+        force)."""
+        entered = [(sc, self.entered[sc]) for sc in [scope] + self.t.scope_nested[scope]]
+        fired = [(st, self.fired[st]) for st in self.t.scope_sites[scope]]
         for st, _ in fired:
             self.fired[st] = False
         for sc, _ in entered[1:]:
             self.entered[sc] = False
         self.entered[scope] = True
         try:
-            return self._blocked(scope, seed, comp)
+            return self._blocked(scope, seed, comp) or self._unsat_blocked(scope, seed)
         finally:
             for sc, v in entered:
                 self.entered[sc] = v
             for st, v in fired:
                 self.fired[st] = v
+
+    # -- select lookahead in a parallel (bug 26) -------------------------------
+
+    _SURE = (SC.ScopeKind.ACTIVITY, SC.ScopeKind.SEQUENCE, SC.ScopeKind.PARALLEL,
+             SC.ScopeKind.SCHEDULE, SC.ScopeKind.ATOMIC,
+             SC.ScopeKind.LOOP_BODY_CERTAIN, SC.ScopeKind.REPLICATE_ITER)
+
+    def _par_branch(self, key):
+        """The concurrent branch a footprint branch *key* belongs to: the
+        alternatives of one select directly below a parallel are each a
+        footprint branch, but together one branch of it."""
+        if isinstance(key, int):
+            sc = self.t.tree.scopes[key]
+            if sc.kind == SC.ScopeKind.SELECT_BRANCH and sc.select is not None:
+                return ("select", sc.select)
+        return key
+
+    def _below(self, scope: int, par: int):
+        """The scopes from *scope* (exclusive) up to parallel *par*
+        (exclusive), and the key of *par*'s branch *scope* is in; None if
+        *scope* is not inside *par*."""
+        t, path = self.t, []
+        prev, sc = scope, t.tree.scopes[scope].parent
+        while sc is not None:
+            if sc == par:
+                return path, prev
+            path.append(sc)
+            prev, sc = sc, t.tree.scopes[sc].parent
+        return None
+
+    def _pending_selects(self, scope: int, par: int, epoch: int) -> List[List[int]]:
+        """The selects in the branches of parallel *par* concurrent with
+        select branch *scope*'s that will run in this traversal of *par* and
+        have not chosen yet: each as its branch scopes. Only selects of the
+        same activity (one component instance) are looked at."""
+        t = self.t
+        me = self._below(scope, par)
+        mine = self._par_branch(me[1])
+        node = t.tree.scopes[scope].node
+        groups: Dict[int, List[int]] = {}
+        for sc in t.tree.scopes:
+            if sc.kind != SC.ScopeKind.SELECT_BRANCH or sc.select is None \
+                    or sc.node != node or sc.select == t.tree.scopes[scope].select:
+                continue
+            groups.setdefault(sc.select, []).append(sc.id)
+        out = []
+        for g in sorted(groups):
+            brs = groups[g]
+            if any(self.chosen.get(b) == epoch for b in brs):
+                continue                    # chosen already
+            where = self._below(brs[0], par)
+            if where is None or self._par_branch(where[1]) == mine:
+                continue
+            sure = True
+            for sc in where[0]:
+                k = t.tree.scopes[sc].kind
+                if k == SC.ScopeKind.SELECT_BRANCH:
+                    sure = self.chosen.get(sc) == epoch
+                elif k not in self._SURE:
+                    sure = self.entered[sc]
+                if not sure:
+                    break
+            if sure:
+                out.append(brs)
+        return out
+
+    def _starves(self, scope: int, seed: int, comp) -> Optional[str]:
+        """Bug 26: choosing select branch *scope* inside a ``parallel``
+        whose branches share pools must leave every select still to choose
+        in the other branches a branch it can take (LRM 11.4.4.1 f: only a
+        branch valid under the resource requirements is a candidate; 11.3.4:
+        the branches' claims are concurrent). A search over those selects'
+        branches, each tried as chosen (``select_chosen``) in declaration
+        order; nothing drawn, and every footprint and choice restored. The
+        reason, or None."""
+        t = self.t
+        if not t.par or t.tree.scopes[scope].kind != SC.ScopeKind.SELECT_BRANCH:
+            return None
+        todo: List[List[int]] = []
+        seen = set()
+        for par in t.par:
+            fp = self.footprint.get(par)
+            if fp is None or fp[0] != self.entered_at[par] \
+                    or self._below(scope, par) is None:
+                continue
+            for brs in self._pending_selects(scope, par, fp[0]):
+                if brs[0] not in seen:
+                    seen.add(brs[0])
+                    todo.append(brs)
+        if not todo:
+            return None
+        def snap():
+            return (dict(self.chosen),
+                    {sc: [dict(d) for d in fp[1]] for sc, fp in self.footprint.items()})
+
+        def load(mark):
+            self.chosen.clear()
+            self.chosen.update(mark[0])
+            for sc, fps in mark[1].items():
+                for d, was in zip(self.footprint[sc][1], fps):
+                    d.clear()
+                    d.update(was)
+
+        def fits(k: int) -> Optional[int]:
+            # None, or the first select of todo[k:] that can take no branch
+            # whichever branches the ones before it take
+            if k == len(todo):
+                return None
+            for b in todo[k]:
+                mark = snap()
+                if self._branch_blocked(b, seed, comp) is None:
+                    self.select_chosen(b, comp)
+                    if fits(k + 1) is None:
+                        load(mark)
+                        return None
+                load(mark)
+            return k
+
+        start = snap()
+        try:
+            self.select_chosen(scope, comp)
+            bad = fits(0)
+        finally:
+            load(start)
+        if bad is None:
+            return None
+        return "choosing it leaves the select with branch block %d of a concurrent " \
+               "branch of the parallel no branch it can take (LRM 11.4.4.1 f)" % todo[bad][0]
+
+    def _unsat_blocked(self, scope: int, seed: int) -> Optional[str]:
+        """Bug 19: a traversal of select branch *scope* (live once it is
+        entered) whose cone has no solution with the constraints that would
+        then be in force: the branch is not valid "according to the active
+        constraint ... requirements" (11.4.4.1 f), so it is not a candidate.
+        Probed as if the block were entered: its handles reset (13.4.8),
+        lookahead as in :meth:`solve`, values committed before the select
+        pinned. Nothing is written. A traversal that would infer an action,
+        pick a buffer object or a stream partner is left to its own solve
+        (and to :meth:`_blocked`). The reason, or None."""
+        t = self.t
+        targets = sorted({d for st in t.scope_sites[scope]
+                          for d in t.subtree[t.sites[st][1]]})
+        saved = [(d, self.committed[d], self.started[d], self.by_site[d])
+                 for d in targets]
+        for d in targets:
+            self.committed[d] = self.started[d] = False
+            self.by_site[d] = None
+        held = self.attr_held
+        if t.scopes[scope][0]:
+            # entering the branch (a committing scope) frees the resource
+            # attributes no claim fixed, as enter_scope does (F8.6e)
+            self.attr_held = held & self.attr_claimed
+        try:
+            probed = set()
+            for st in t.scope_sites[scope]:
+                node = t.sites[st][1]
+                if not self.scope_live(t.sites[st][2]) or node in probed:
+                    continue
+                probed.add(node)
+                tn = t.tree.nodes[node]
+                if (t.nodes_picks[node] or getattr(tn, "stream_infer", None)
+                        or getattr(tn, "state_infer", None)
+                        or t.addr_claims[node] or node in t.inferred
+                        or node not in t.cone_of):
+                    continue            # (no cone: its own problem, unconditional)
+                cone = t.cones[t.cone_of[node]]
+                enabled = tuple(i for i, c in enumerate(cone.constraints)
+                                if self._in_force(c, node, st))
+                if not enabled:
+                    continue
+                pins = []
+                for i, v in enumerate(cone.vars):
+                    pin = self._pin(v, node, None, probe=True)
+                    if pin is not None:
+                        pins.append((i, v, pin))
+                if self._attempt(node, cone, t.blob(cone, enabled), pins, seed,
+                                 write=False) is None:
+                    n = t.nodes[node]
+                    return "no values for traversal %r (%s) satisfy the " \
+                           "constraints in force" % (n.path or "<root>", n.type_qname)
+            return None
+        finally:
+            self.attr_held = held
+            for d, c, s_, b in saved:
+                self.committed[d], self.started[d], self.by_site[d] = c, s_, b
 
     def _blocked(self, scope: int, seed: int, comp) -> Optional[str]:
         t = self.t
