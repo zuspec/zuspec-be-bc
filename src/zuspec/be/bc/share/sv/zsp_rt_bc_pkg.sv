@@ -91,6 +91,9 @@ package zsp_rt_bc_pkg;
 
       pure virtual function string instance_path(input int i);
       pure virtual function string api_hash();
+      pure virtual function string import_hash();
+      pure virtual function string import_sigs();
+      pure virtual function string entry_hash(input string sym);
       pure virtual function string instance_type(input int i);
       pure virtual function int api_id(input string name);
       pure virtual function int missing_links(input string linked);
@@ -433,6 +436,37 @@ package zsp_rt_bc_pkg;
           pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
           pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
           __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "api_hash", __args);
+          __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function string import_hash();
+          pyhdl_if::PyObject __res;
+          string __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "import_hash", __args);
+          __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function string import_sigs();
+          pyhdl_if::PyObject __res;
+          string __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "import_sigs", __args);
+          __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function string entry_hash(input string sym);
+          pyhdl_if::PyObject __res;
+          string __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(1);
+          void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyUnicode_FromString(sym)));
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "entry_hash", __args);
           __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
           pyhdl_if::PyGILState_Release(state);
           return __ret;
@@ -1294,6 +1328,21 @@ package zsp_rt_bc_pkg;
     virtual function string api_hash();
       sync();
       return py.api_hash();
+    endfunction
+
+    virtual function string import_hash();
+      sync();
+      return py.import_hash();
+    endfunction
+
+    virtual function string import_sigs();
+      sync();
+      return py.import_sigs();
+    endfunction
+
+    virtual function string entry_hash(string sym);
+      sync();
+      return py.entry_hash(sym);
     endfunction
 
     virtual function string instance_type(int i);
