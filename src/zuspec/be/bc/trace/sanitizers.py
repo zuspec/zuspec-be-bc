@@ -31,9 +31,13 @@ on whatever produced the stream: a register fake or, later, RTL.
   (the ``access`` event says ``discarded``). A test that means the clear
   says so with ``@pssunit_pkg::allow {.what = "rc-read"}``.
 * ``unbound`` (P2.5c) -- an access to a register of a group no ``set_handle``
-  has placed: the group's handle is still 0, so the register's address is
-  its bare offset. A group really placed at address 0 looks the same; its
-  tests say ``@pssunit_pkg::allow {.what = "unbound"}``.
+  has placed. The engine says whether the group's handle has been written
+  (the ``access`` event's ``placed``, from the Python engine's component
+  object), so a group placed at address 0 is placed. An engine that does
+  not say (the C engine) is judged by the address: the group's handle is
+  still 0, so the register's address is its bare offset, and a group really
+  placed at 0 looks the same; its tests say
+  ``@pssunit_pkg::allow {.what = "unbound"}``.
 * ``unconsumed-irq`` (P2.6b) -- an interrupt raised (``ctx.raise_irq``) that
   nothing delivers: the run has no interrupt handler (``irq_handler``) and
   the platform no ``raise_irq`` of its own, so nothing ever sees it. Located at the access or import whose double
@@ -122,7 +126,11 @@ class Sanitizers:
         rid = detail.get("reg_id")
         unbound = None
         if rid is not None and rid in self.registers:
-            if addr == self.registers[rid]["offset"]:
+            # Decided on the handle when the engine says (``placed``): a group
+            # placed at 0 is placed. Else on the address: its bare offset.
+            placed = detail.get("placed")
+            if placed is False or (placed is None
+                                   and addr == self.registers[rid]["offset"]):
                 unbound = self._unbound(rid, rw, addr, src_ref)
             self._place(rid, addr)
         else:

@@ -241,6 +241,15 @@ def _access(vm, frame, rw, w, addr, data):
     r = vm.reg_id(frame)
     if r is not None:
         d["reg_id"] = r
+        # Whether the register's group has been placed (set_handle): the
+        # `unbound` check's answer, which the address cannot give (a group
+        # may be placed at 0).
+        placed = getattr(vm.cobj, "placed", None)
+        comps = getattr(vm.model, "components", None)
+        slot = comps.group_handle_slot(r) if (placed is not None
+                                              and comps is not None) else None
+        if slot is not None:
+            d["placed"] = slot in placed
         if rw == "r" and vm.discarded(frame):
             d["discarded"] = True
     return d
