@@ -52,10 +52,21 @@ def test_strings():
     assert fmt("%s=%3s", (STR, 0), (STR, 1), strings=["a", "b"]) == "a=  b"
 
 
-def test_d_on_unsigned_is_converted_to_signed_at_its_width():
+U3 = {"kind": "int", "width": 3, "signed": False}
+I8 = {"kind": "int", "width": 8, "signed": True}
+
+
+def test_d_on_unsigned_is_converted_to_signed_wide_enough_to_keep_its_value():
     # 21.1.1 c): "if %d is used for a parameter of an unsigned type, the value is
-    # converted to signed type before being formatted".
-    assert fmt("%d", (U8, 200)) == "-56"
+    # converted to signed type before being formatted". The LRM gives no width;
+    # as SystemVerilog's %d, the signed type is wide enough to keep the value.
+    assert fmt("%d", (U8, 200)) == "200"
+    assert fmt("%d", (U3, 7)) == "7"
+    assert fmt("%d", (U64, -1)) == "18446744073709551615"
+    assert fmt("%+d", (U8, 200)) == "+200"
+    # a signed value is unchanged
+    assert fmt("%d", (I8, -56)) == "-56"
+    assert fmt("%d", (I8, 127)) == "127"
 
 
 @pytest.mark.parametrize("bad", ["%", "abc %q", "%%%", "%5%"])
