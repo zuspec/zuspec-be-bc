@@ -67,3 +67,28 @@ def test_select_choice_covers_all_branches_over_many_seeds():
     for seed in range(200):
         seen.add(select_choice(SeedStream(seed), [1, 1, 1]))
     assert seen == {0, 1, 2}
+
+
+def test_next_below_reads_the_high_bits():
+    """next_below is floor(raw * n / 2**64) (determinism.md section 1). The
+    old `raw % n` read the LCG's low bits, whose bit k has period 2**(k+1):
+    every two-way draw alternated (pssc bug 20)."""
+    s, raw = SeedStream(5), SeedStream(5)
+    for n in (2, 3, 4, 10, 1 << 32, (1 << 64) - 1):
+        assert s.next_below(n) == (raw.next_raw() * n) >> 64
+
+
+def test_two_way_draws_do_not_alternate():
+    s = SeedStream(1)
+    bits = [s.next_below(2) for _ in range(64)]
+    assert any(a == b for a, b in zip(bits, bits[1:]))
+
+
+def test_weighted_select_is_not_a_rotation():
+    """Weights 1:3 sum to 4: with `raw % 4` the choices repeated every 4
+    draws on every seed (`3331`, pssc probe E3b)."""
+    for seed in range(4):
+        s = SeedStream(seed)
+        picks = [select_choice(s, [1, 3]) for _ in range(300)]
+        assert picks[:4] * 75 != picks
+        assert 45 <= picks.count(0) <= 105

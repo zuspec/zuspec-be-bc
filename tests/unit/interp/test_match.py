@@ -48,9 +48,13 @@ def test_match_falls_to_default():
     assert _run(_match_coro(default_body=[_set("r", 99)]), 7) == 99
 
 
-def test_match_no_default_no_case_leaves_prior_value():
-    # no match, no default -> r keeps its pre-match value (0)
-    assert _run(_match_coro(), 7) == 0
+def test_match_no_default_no_case_is_an_error():
+    # no match and no default is an error (LRM 11.4.6 g); it used to run
+    # nothing, silently
+    import pytest
+    from zuspec.be.bc.interp.ops_proc import VMError
+    with pytest.raises(VMError, match="11.4.6"):
+        _run(_match_coro(), 7)
 
 
 def test_match_only_one_case_body_runs():

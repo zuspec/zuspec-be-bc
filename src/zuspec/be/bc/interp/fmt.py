@@ -11,8 +11,10 @@ its static type (:meth:`..lower.types.T.descriptor`), which is what decides how
 it prints:
 
 * ``%d`` prints the value as signed. Rule c) says an unsigned argument "is
-  converted to signed type before being formatted"; this takes that literally,
-  at the argument's own width.
+  converted to signed type before being formatted" but gives no width; as
+  SystemVerilog's ``%d`` does, it is converted to a signed type wide enough to
+  hold its value, so an unsigned value always prints non-negative (a ``bit[3]``
+  holding 7 prints ``7``, not ``-1``). A signed value prints as itself.
 * ``%u %x %X %o %b %B`` print the value as unsigned at the argument's width.
 * ``%n`` prints a bool as ``true``/``false`` and an enum as its item name.
 * ``%s`` prints a string.
@@ -79,7 +81,9 @@ def _signed(v: int, width: int) -> int:
 
 def _render_int(spec: Spec, value: int, desc: dict) -> str:
     width = max(1, int(desc.get("width", 64)))
-    if spec.conv == "d":
+    if spec.conv == "d" and desc.get("signed", True):
+        # 21.1.1 c): an unsigned value converts to a signed type wide enough
+        # to keep it (as SystemVerilog's %d), so it is read unsigned below.
         n = _signed(value, width)
     else:
         n = _unsigned(value, width)

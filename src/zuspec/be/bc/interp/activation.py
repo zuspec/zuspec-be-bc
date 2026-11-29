@@ -334,6 +334,16 @@ class ActivationTable:
         #: alignment slot, ((trait field, slot), ...)) (F7.3e)
         self.addr_contig = [list(getattr(nd, "addr_contig", None) or ())
                             for nd in tree.nodes]
+        #: bug 29: node -> the claims its buffer outputs carry, (index in
+        #: addr_claims, output ref); the inputs its outputs carry on, (input
+        #: ref, output ref); its outputs' bound consumers, (output ref,
+        #: input node, input ref)
+        self.addr_carry = [list(getattr(nd, "addr_carry", None) or ())
+                           for nd in tree.nodes]
+        self.flow_carry = [list(getattr(nd, "flow_carry", None) or ())
+                           for nd in tree.nodes]
+        self.carry_binds = [list(getattr(nd, "carry_binds", None) or ())
+                            for nd in tree.nodes]
         #: space -> its allocatable regions, (lo, size, trait), where the run
         #: places contiguous claims (:meth:`set_regions`)
         self.addr_regions: Dict[str, List[tuple]] = {}
@@ -746,6 +756,19 @@ class Activation:
         #: (space, addr, size, stim, type): who owned a region a late write
         #: hits. Bounded: only for attribution (:meth:`owners`)
         self.addr_history: Deque[tuple] = deque(maxlen=64)
+        #: bug 29: an allocation a buffer object carries past its claimer
+        #: (LRM 24.8.5, Table 29): id(ledger entry) -> [space, entry, holders]
+        #: (each object carrying it, and each bound consumer waiting for
+        #: it); released when the last lets go
+        self.addr_refs: Dict[int, list] = {}
+        #: id(buffer object) -> the allocations it carries, (space, entry)
+        self.obj_allocs: Dict[int, List[tuple]] = {}
+        #: id(buffer object) -> [consumers running, consumers completed]
+        self.obj_users: Dict[int, List[int]] = {}
+        #: node -> the carrying objects it picked: (input ref, pool, object)
+        self.node_objs: Dict[int, List[tuple]] = {}
+        #: input node -> (input ref, space, entry) a bound producer passed it
+        self.bound_allocs: Dict[int, List[tuple]] = {}
         #: buffer pool id -> times picked -> the objects completed actions
         #: output to it that were picked that many times: [values, times
         #: picked, index in its list]
@@ -1056,24 +1079,111 @@ class Activation:
             rel = self.released.setdefault(pid, {})
             if rel.get(key, -1) < h[4]:
                 rel[key] = h[4]
+        if completed and not faults.on("skip-buffer-wait"):
+            # first: an object it outputs may carry its allocations on
+            self.publish_buffers(node, comp)
+        if completed and not faults.on("short-claim"):
+            self._carry_bound(node)
         for sp, h in self.addr_held_by.pop(node, ()):
             if h[4]:
                 continue                     # permanent: never released
-            self.addr_live[sp].remove(h)
-            self.addr_history.append((sp, h[2], h[3], h[6], h[7]))
-            key = (h[0], h[1], h[2], h[3])
-            rel = self.addr_released.setdefault(sp, {})
-            if rel.get(key, -1) < h[5]:
-                rel[key] = h[5]
+            if id(h) in self.addr_refs:
+                continue                     # carried on (bug 29)
+            # (a claim an output carries that no object or bind took has no
+            # consumer: it ends with its claimer, LRM Table 29)
+            self._addr_release(sp, h, node)
+        for _, pid, obj in self.node_objs.pop(node, ()):
+            self._obj_done(pid, obj, node, completed)
+        for _, sp, h in self.bound_allocs.pop(node, ()):
+            self._addr_drop(sp, h, node)
         if self.state_live.pop(node, None) is not None and self.state_waiters:
             self.waking += self.state_waiters
             self.state_waiters = []
         if not completed:
             return
-        if not faults.on("skip-buffer-wait"):
-            self.publish_buffers(node, comp)
         if not faults.on("race-state"):
             self.publish_states(node, comp)
+
+    # -- allocations carried by buffer objects (bug 29) ----------------------
+
+    def _addr_release(self, sp: str, h: list, node: int) -> None:
+        """Ledger entry *h* of space *sp* is released, its last holder
+        *node* ending: later claims concurrent with *node* or its claimer
+        still keep out of it (as :meth:`_apart`)."""
+        self.addr_live[sp].remove(h)
+        self.addr_history.append((sp, h[2], h[3], h[6], h[7]))
+        rel = self.addr_released.setdefault(sp, {})
+        key = (h[0], h[1], h[2], h[3])
+        if rel.get(key, -1) < h[5]:
+            rel[key] = h[5]
+        if node != h[0]:
+            key = (node, self.by_site[node], h[2], h[3])
+            if rel.get(key, -1) < self.clock:
+                rel[key] = self.clock
+
+    def _addr_hold(self, sp: str, h: list) -> None:
+        r = self.addr_refs.get(id(h))
+        if r is None:
+            self.addr_refs[id(h)] = [sp, h, 1]
+        else:
+            r[2] += 1
+
+    def _addr_drop(self, sp: str, h: list, node: int) -> None:
+        r = self.addr_refs[id(h)]
+        r[2] -= 1
+        if r[2] == 0:
+            del self.addr_refs[id(h)]
+            if any(x is h for x in self.addr_live.get(sp, ())) and not any(
+                    x is h for _, x in self.addr_held_by.get(h[0], ())):
+                self._addr_release(sp, h, node)
+
+    def _input_allocs(self, node: int, ref: str) -> List[tuple]:
+        """The allocations *node*'s buffer input *ref* carries to it."""
+        out = [a for r, pid, obj in self.node_objs.get(node, ()) if r == ref
+               for a in self.obj_allocs.get(id(obj), ())]
+        out += [(sp, h) for r, sp, h in self.bound_allocs.get(node, ()) if r == ref]
+        return out
+
+    def _output_allocs(self, node: int, ref: str) -> List[tuple]:
+        """The allocations *node*'s buffer output *ref* carries: its claims
+        in it or whose handle is stored in it, and those of the inputs whose
+        handles are (LRM 24.8.5)."""
+        mine = {i for i, r in self.t.addr_carry[node] if r == ref}
+        out = [(sp, h) for sp, h in self.addr_held_by.get(node, ())
+               if h[8] in mine and not h[4]]
+        for i, o in self.t.flow_carry[node]:
+            if o == ref:
+                out += [a for a in self._input_allocs(node, i) if a not in out]
+        return out
+
+    def _carry_bound(self, node: int) -> None:
+        """*node* ends: each consumer ``bind`` ties to an output carrying
+        allocations holds them until it ends."""
+        for oref, inode, iref in self.t.carry_binds[node]:
+            for sp, h in self._output_allocs(node, oref):
+                self._addr_hold(sp, h)
+                self.bound_allocs.setdefault(inode, []).append((iref, sp, h))
+
+    def _obj_done(self, pid: int, obj: list, node: int, completed: bool) -> None:
+        """A consumer (*node*) of carrying buffer object *obj* ends. Once
+        one has completed and none is running, the object is retired: no
+        later input picks it (its memory may be reused), and the allocations
+        it carries are let go."""
+        u = self.obj_users[id(obj)]
+        u[0] -= 1
+        if completed:
+            u[1] += 1
+        if u[0] or not u[1]:
+            return
+        objs = self.outputs.get(pid, {}).get(obj[1], [])
+        if obj[2] < len(objs) and objs[obj[2]] is obj:
+            last = objs.pop()
+            if last is not obj:
+                objs[obj[2]] = last
+                last[2] = obj[2]
+        del self.obj_users[id(obj)]
+        for sp, h in self.obj_allocs.pop(id(obj), ()):
+            self._addr_drop(sp, h, node)
 
     def _state_refs(self, node: int, comp) -> List[tuple]:
         """*node*'s state references as ``(pool, writes)``: its state
@@ -1158,6 +1268,13 @@ class Activation:
             pid = _pool_for(w.pools, comp)
             fresh = self.outputs.setdefault(pid, {}).setdefault(0, [])
             fresh.append([tuple(self.obj.get_field(s) for s in w.src), 0, len(fresh)])
+            allocs = self._output_allocs(node, w.ref) if not faults.on("short-claim") else ()
+            if allocs:
+                # bug 29: the object carries them until its consumers end
+                self.obj_allocs[id(fresh[-1])] = allocs
+                self.obj_users[id(fresh[-1])] = [0, 0]
+                for sp, h in allocs:
+                    self._addr_hold(sp, h)
             if plan is not None:
                 fresh[-1].append(plan.flow_out(
                     "buffer", self._pool_name(pid), self.occ[node],
@@ -1286,7 +1403,7 @@ class Activation:
                 addr = g(a)
             h = [node, self.by_site[node], addr, g(sz),
                  bool(g(perm)) if perm is not None else False, self.clock,
-                 stim, self.t.nodes[node].type_qname]
+                 stim, self.t.nodes[node].type_qname, i]
             self.addr_live.setdefault(sp, []).append(h)
             self.addr_held_by.setdefault(node, []).append((sp, h))
 
@@ -1484,7 +1601,15 @@ class Activation:
                           for s, val in zip(pk.slots, obj[0]) if s in var_of]
                 if self._attempt(node, cone, blob, pins + extra, seed,
                                  enabled=enabled):
+                    # every leaf is the object's, also those no constraint
+                    # reads (a handle its producer's exec set; bug 29)
+                    for s, val in zip(pk.slots, obj[0]):
+                        self.obj.set_field(s, val)
                     self._picked(pid, obj)
+                    if id(obj) in self.obj_users:
+                        # bug 29: it holds the object's allocations while it runs
+                        self.obj_users[id(obj)][0] += 1
+                        self.node_objs.setdefault(node, []).append((pk.ref, pid, obj))
                     if len(obj) > 3 and self.occ[node] is not None:
                         self.plan.consume(obj[3], self.occ[node])
                     break
@@ -1879,26 +2004,219 @@ class Activation:
         and for which no action can be inferred (none is a candidate, or
         none can hold with it; 11.3.7: none inside an enclosing atomic
         block). The reason, or None when the branch may be chosen. Nothing
-        is turned on: the branch's own solves infer as usual."""
+        is turned on: the branch's own solves infer as usual. Bug 19: also
+        one whose constraints cannot hold (``_unsat_blocked``); bug 26: also
+        one whose choice leaves a select in a concurrent branch of an
+        enclosing parallel no branch it can take (``_starves``)."""
         t = self.t
         if t.tree.scopes[scope].kind != SC.ScopeKind.SELECT_BRANCH \
                 or faults.on("select-no-prune"):
             return None
-        # probed as if the block were entered (its constraints in force)
-        entered = [(sc, self.entered[sc]) for sc in [scope] + t.scope_nested[scope]]
-        fired = [(st, self.fired[st]) for st in t.scope_sites[scope]]
+        return self._branch_blocked(scope, seed, comp) or self._starves(scope, seed, comp)
+
+    def _branch_blocked(self, scope: int, seed: int, comp) -> Optional[str]:
+        """``select_blocked`` without the lookahead over sibling selects
+        (bug 26), probed as if the block were entered (its constraints in
+        force)."""
+        entered = [(sc, self.entered[sc]) for sc in [scope] + self.t.scope_nested[scope]]
+        fired = [(st, self.fired[st]) for st in self.t.scope_sites[scope]]
         for st, _ in fired:
             self.fired[st] = False
         for sc, _ in entered[1:]:
             self.entered[sc] = False
         self.entered[scope] = True
         try:
-            return self._blocked(scope, seed, comp)
+            return self._blocked(scope, seed, comp) or self._unsat_blocked(scope, seed)
         finally:
             for sc, v in entered:
                 self.entered[sc] = v
             for st, v in fired:
                 self.fired[st] = v
+
+    # -- select lookahead in a parallel (bug 26) -------------------------------
+
+    _SURE = (SC.ScopeKind.ACTIVITY, SC.ScopeKind.SEQUENCE, SC.ScopeKind.PARALLEL,
+             SC.ScopeKind.SCHEDULE, SC.ScopeKind.ATOMIC,
+             SC.ScopeKind.LOOP_BODY_CERTAIN, SC.ScopeKind.REPLICATE_ITER)
+
+    def _par_branch(self, key):
+        """The concurrent branch a footprint branch *key* belongs to: the
+        alternatives of one select directly below a parallel are each a
+        footprint branch, but together one branch of it."""
+        if isinstance(key, int):
+            sc = self.t.tree.scopes[key]
+            if sc.kind == SC.ScopeKind.SELECT_BRANCH and sc.select is not None:
+                return ("select", sc.select)
+        return key
+
+    def _below(self, scope: int, par: int):
+        """The scopes from *scope* (exclusive) up to parallel *par*
+        (exclusive), and the key of *par*'s branch *scope* is in; None if
+        *scope* is not inside *par*."""
+        t, path = self.t, []
+        prev, sc = scope, t.tree.scopes[scope].parent
+        while sc is not None:
+            if sc == par:
+                return path, prev
+            path.append(sc)
+            prev, sc = sc, t.tree.scopes[sc].parent
+        return None
+
+    def _pending_selects(self, scope: int, par: int, epoch: int) -> List[List[int]]:
+        """The selects in the branches of parallel *par* concurrent with
+        select branch *scope*'s that will run in this traversal of *par* and
+        have not chosen yet: each as its branch scopes. Only selects of the
+        same activity (one component instance) are looked at."""
+        t = self.t
+        me = self._below(scope, par)
+        mine = self._par_branch(me[1])
+        node = t.tree.scopes[scope].node
+        groups: Dict[int, List[int]] = {}
+        for sc in t.tree.scopes:
+            if sc.kind != SC.ScopeKind.SELECT_BRANCH or sc.select is None \
+                    or sc.node != node or sc.select == t.tree.scopes[scope].select:
+                continue
+            groups.setdefault(sc.select, []).append(sc.id)
+        out = []
+        for g in sorted(groups):
+            brs = groups[g]
+            if any(self.chosen.get(b) == epoch for b in brs):
+                continue                    # chosen already
+            where = self._below(brs[0], par)
+            if where is None or self._par_branch(where[1]) == mine:
+                continue
+            sure = True
+            for sc in where[0]:
+                k = t.tree.scopes[sc].kind
+                if k == SC.ScopeKind.SELECT_BRANCH:
+                    sure = self.chosen.get(sc) == epoch
+                elif k not in self._SURE:
+                    sure = self.entered[sc]
+                if not sure:
+                    break
+            if sure:
+                out.append(brs)
+        return out
+
+    def _starves(self, scope: int, seed: int, comp) -> Optional[str]:
+        """Bug 26: choosing select branch *scope* inside a ``parallel``
+        whose branches share pools must leave every select still to choose
+        in the other branches a branch it can take (LRM 11.4.4.1 f: only a
+        branch valid under the resource requirements is a candidate; 11.3.4:
+        the branches' claims are concurrent). A search over those selects'
+        branches, each tried as chosen (``select_chosen``) in declaration
+        order; nothing drawn, and every footprint and choice restored. The
+        reason, or None."""
+        t = self.t
+        if not t.par or t.tree.scopes[scope].kind != SC.ScopeKind.SELECT_BRANCH:
+            return None
+        todo: List[List[int]] = []
+        seen = set()
+        for par in t.par:
+            fp = self.footprint.get(par)
+            if fp is None or fp[0] != self.entered_at[par] \
+                    or self._below(scope, par) is None:
+                continue
+            for brs in self._pending_selects(scope, par, fp[0]):
+                if brs[0] not in seen:
+                    seen.add(brs[0])
+                    todo.append(brs)
+        if not todo:
+            return None
+        def snap():
+            return (dict(self.chosen),
+                    {sc: [dict(d) for d in fp[1]] for sc, fp in self.footprint.items()})
+
+        def load(mark):
+            self.chosen.clear()
+            self.chosen.update(mark[0])
+            for sc, fps in mark[1].items():
+                for d, was in zip(self.footprint[sc][1], fps):
+                    d.clear()
+                    d.update(was)
+
+        def fits(k: int) -> Optional[int]:
+            # None, or the first select of todo[k:] that can take no branch
+            # whichever branches the ones before it take
+            if k == len(todo):
+                return None
+            for b in todo[k]:
+                mark = snap()
+                if self._branch_blocked(b, seed, comp) is None:
+                    self.select_chosen(b, comp)
+                    if fits(k + 1) is None:
+                        load(mark)
+                        return None
+                load(mark)
+            return k
+
+        start = snap()
+        try:
+            self.select_chosen(scope, comp)
+            bad = fits(0)
+        finally:
+            load(start)
+        if bad is None:
+            return None
+        return "choosing it leaves the select with branch block %d of a concurrent " \
+               "branch of the parallel no branch it can take (LRM 11.4.4.1 f)" % todo[bad][0]
+
+    def _unsat_blocked(self, scope: int, seed: int) -> Optional[str]:
+        """Bug 19: a traversal of select branch *scope* (live once it is
+        entered) whose cone has no solution with the constraints that would
+        then be in force: the branch is not valid "according to the active
+        constraint ... requirements" (11.4.4.1 f), so it is not a candidate.
+        Probed as if the block were entered: its handles reset (13.4.8),
+        lookahead as in :meth:`solve`, values committed before the select
+        pinned. Nothing is written. A traversal that would infer an action,
+        pick a buffer object or a stream partner is left to its own solve
+        (and to :meth:`_blocked`). The reason, or None."""
+        t = self.t
+        targets = sorted({d for st in t.scope_sites[scope]
+                          for d in t.subtree[t.sites[st][1]]})
+        saved = [(d, self.committed[d], self.started[d], self.by_site[d])
+                 for d in targets]
+        for d in targets:
+            self.committed[d] = self.started[d] = False
+            self.by_site[d] = None
+        held = self.attr_held
+        if t.scopes[scope][0]:
+            # entering the branch (a committing scope) frees the resource
+            # attributes no claim fixed, as enter_scope does (F8.6e)
+            self.attr_held = held & self.attr_claimed
+        try:
+            probed = set()
+            for st in t.scope_sites[scope]:
+                node = t.sites[st][1]
+                if not self.scope_live(t.sites[st][2]) or node in probed:
+                    continue
+                probed.add(node)
+                tn = t.tree.nodes[node]
+                if (t.nodes_picks[node] or getattr(tn, "stream_infer", None)
+                        or getattr(tn, "state_infer", None)
+                        or t.addr_claims[node] or node in t.inferred
+                        or node not in t.cone_of):
+                    continue            # (no cone: its own problem, unconditional)
+                cone = t.cones[t.cone_of[node]]
+                enabled = tuple(i for i, c in enumerate(cone.constraints)
+                                if self._in_force(c, node, st))
+                if not enabled:
+                    continue
+                pins = []
+                for i, v in enumerate(cone.vars):
+                    pin = self._pin(v, node, None, probe=True)
+                    if pin is not None:
+                        pins.append((i, v, pin))
+                if self._attempt(node, cone, t.blob(cone, enabled), pins, seed,
+                                 write=False) is None:
+                    n = t.nodes[node]
+                    return "no values for traversal %r (%s) satisfy the " \
+                           "constraints in force" % (n.path or "<root>", n.type_qname)
+            return None
+        finally:
+            self.attr_held = held
+            for d, c, s_, b in saved:
+                self.committed[d], self.started[d], self.by_site[d] = c, s_, b
 
     def _blocked(self, scope: int, seed: int, comp) -> Optional[str]:
         t = self.t

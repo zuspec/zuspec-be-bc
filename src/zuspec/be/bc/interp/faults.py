@@ -17,6 +17,10 @@ import os
 DOC = {
     "ignore-lock": "a claim excludes no instance: a lock does not keep "
                    "others out (activation `_busy`)",
+    "short-claim": "an allocation a buffer object carries (a claim in it, or "
+                   "one whose handle is stored in it) is released when its "
+                   "claimer ends, not when the object's last consumer does "
+                   "(activation `exit_node`, `publish_buffers`; pssc bug 29)",
     "skip-buffer-wait": "a buffer output is offered to consumers when its "
                         "producer is solved, not when it completes "
                         "(activation `commit` / `exit_node`)",

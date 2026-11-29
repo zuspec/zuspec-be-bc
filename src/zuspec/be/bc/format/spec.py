@@ -583,7 +583,7 @@ RECORDS: List[Record] = [
             Field("kind", "u32", comment="index in ScopeKind order"),
             Field("parent", "u32", comment="0xFFFFFFFF = none"),
             Field("node", "u32"),
-            Field("_pad", "u32"),
+            Field("select", "u32", comment="SELECT_BRANCH: its select's first branch scope + 1; 0 = none (bug 26)"),
         ),
         doc=("One activity block (16 bytes; ACT section)."),
     ),

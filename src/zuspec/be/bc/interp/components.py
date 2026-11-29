@@ -10,9 +10,31 @@ to completion before the entry action starts (LRM 20.1.3: before the root
 action's ``pre_solve``).
 """
 
-from typing import List, Optional
+from typing import FrozenSet, List, Optional, Set
 
 from .extern import Obj
+
+#: A register group's handle slot (ir-core ``comp_tree.HANDLE``).
+HANDLE = "$handle"
+
+
+class CompObj(Obj):
+    """The component object of a tree with register groups: it notes which
+    groups' handles have been written (``set_handle``, 21.14.4; ``placed``),
+    so a check of an access decides "placed or not" on the handle, never on
+    the address -- a group may be placed at address 0 (the ``unbound``
+    sanitizer)."""
+
+    def __init__(self, field_names, handles: FrozenSet[int]):
+        super().__init__(field_names=field_names)
+        self._handles = handles
+        #: the ``$handle`` slots written since construction began
+        self.placed: Set[int] = set()
+
+    def set_field(self, index: int, value: int) -> None:
+        self.values[index] = int(value)
+        if index in self._handles:
+            self.placed.add(index)
 
 
 class CompTable:
@@ -43,7 +65,28 @@ class CompTable:
         return self.init_coro + 2 if self.run_hooks else None
 
     def new_obj(self) -> Obj:
+        handles = frozenset(i for i, n in enumerate(self.names)
+                            if n == HANDLE or n.endswith("." + HANDLE))
+        if handles:
+            return CompObj(self.names, handles)
         return Obj(field_names=self.names)
+
+    def group_handle_slot(self, inst: int) -> Optional[int]:
+        """The ``$handle`` slot of the register group register instance
+        *inst* is in, or None (not known: no layout names)."""
+        cache = self.__dict__.setdefault("_group_handle", {})
+        if inst in cache:
+            return cache[inst]
+        slot = None
+        if 0 <= inst < len(self.paths) and self.paths[inst]:
+            group = self.paths[inst].rpartition(".")[0]
+            name = f"{group}.{HANDLE}" if group else HANDLE
+            try:
+                slot = self.names.index(name)
+            except ValueError:
+                slot = None
+        cache[inst] = slot
+        return slot
 
     def base(self, comp: Optional[int]) -> int:
         return self.bases[comp] if comp is not None else 0
