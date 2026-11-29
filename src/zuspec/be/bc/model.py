@@ -1510,18 +1510,26 @@ class ZbcModel:
                 r.comp0, r.n_comp = ul(n.comp)
                 r.child0, r.n_children = ul(n.children)
                 ac = getattr(n, "addr_claims", None) or ()
-                if ac:
+                carry = getattr(n, "addr_carry", None) or ()
+                fwd = getattr(n, "flow_carry", None) or ()
+                cb = getattr(n, "carry_binds", None) or ()
+                if ac or carry or fwd or cb:
                     if not lst:
                         lst.append(0)   # index 0 means "none"
                     # n quads, then m contiguous claims (F7.3e): index in
                     # the quads, alignment slot, ``$addr`` slot (F7.4b), k,
-                    # then k (trait, slot) pairs
+                    # then k (trait, slot) pairs; then (bug 29) the claims
+                    # buffer outputs carry, (index, output ref), and the
+                    # inputs outputs carry on, (input ref, output ref)
                     cg = getattr(n, "addr_contig", None) or ()
                     r.addr0, _ = ul([len(ac)] + [v for sp, a, sz, pm in ac
                                                  for v in (st(sp), opt(a), sz, opt(pm))]
                                     + [len(cg)] + [v for i, al, tr, ad in cg
                                                    for v in [i, opt(al), opt(ad), len(tr)]
-                                                   + [w for f, sl in tr for w in (st(f), sl)]])
+                                                   + [w for f, sl in tr for w in (st(f), sl)]]
+                                    + [len(carry)] + [v for i, o in carry for v in (i, st(o))]
+                                    + [len(fwd)] + [v for i, o in fwd for v in (st(i), st(o))]
+                                    + [len(cb)] + [v for o, nd, i in cb for v in (st(o), nd, st(i))])
                 r.claim0, r.n_claims = cnt["claim"], len(n.claims)
                 for c in n.claims:
                     cr = REC["zbc_actclaim"]()
@@ -1711,10 +1719,11 @@ class ZbcModel:
             xs = ul(i, 2 * n)
             return [(xs[j], xs[j + 1]) for j in range(0, len(xs), 2)]
 
-        def contig(i):
-            # The contiguous claims after a node's address quads (F7.3e).
+        def contig(i, carry=False):
+            # The contiguous claims after a node's address quads (F7.3e);
+            # with *carry*, the carry lists after them (bug 29)
             if not i:
-                return []
+                return ([], [], []) if carry else []
             i += 1 + 4 * lst[i]
             out = []
             for _ in range(lst[i] if i < len(lst) else 0):
@@ -1723,7 +1732,22 @@ class ZbcModel:
                 out.append((idx, opt(al), tuple((strings[tr[j]], tr[j + 1])
                                                 for j in range(0, 2 * k, 2)), opt(ad)))
                 i += 4 + 2 * k
-            return out
+            if not carry:
+                return out
+            i += 1
+            ac, fw, cb = [], [], []
+            if i < len(lst):
+                n = lst[i]
+                ac = [(lst[i + 1 + 2 * j], strings[lst[i + 2 + 2 * j]]) for j in range(n)]
+                i += 1 + 2 * n
+                n = lst[i]
+                fw = [(strings[lst[i + 1 + 2 * j]], strings[lst[i + 2 + 2 * j]])
+                      for j in range(n)]
+                i += 1 + 2 * n
+                n = lst[i]
+                cb = [(strings[lst[i + 1 + 3 * j]], lst[i + 2 + 3 * j],
+                       strings[lst[i + 3 + 3 * j]]) for j in range(n)]
+            return ac, fw, cb
 
         def infer_nodes(i, n):
             out = []
@@ -1764,6 +1788,9 @@ class ZbcModel:
                                  (ul(r.addr0 + 1 + 4 * j, 4)
                                   for j in range(lst[r.addr0] if r.addr0 else 0))],
                     addr_contig=contig(r.addr0),
+                    addr_carry=contig(r.addr0, True)[0],
+                    flow_carry=contig(r.addr0, True)[1],
+                    carry_binds=contig(r.addr0, True)[2],
                     claims=[SC.ScClaim(ref=strings[c.ref], lock=bool(c.lock), iid_slot=c.iid_slot,
                                        pools=pairs(c.pool0, c.n_pools))
                             for c in claims[r.claim0:r.claim0 + r.n_claims]],

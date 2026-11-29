@@ -334,6 +334,16 @@ class ActivationTable:
         #: alignment slot, ((trait field, slot), ...)) (F7.3e)
         self.addr_contig = [list(getattr(nd, "addr_contig", None) or ())
                             for nd in tree.nodes]
+        #: bug 29: node -> the claims its buffer outputs carry, (index in
+        #: addr_claims, output ref); the inputs its outputs carry on, (input
+        #: ref, output ref); its outputs' bound consumers, (output ref,
+        #: input node, input ref)
+        self.addr_carry = [list(getattr(nd, "addr_carry", None) or ())
+                           for nd in tree.nodes]
+        self.flow_carry = [list(getattr(nd, "flow_carry", None) or ())
+                           for nd in tree.nodes]
+        self.carry_binds = [list(getattr(nd, "carry_binds", None) or ())
+                            for nd in tree.nodes]
         #: space -> its allocatable regions, (lo, size, trait), where the run
         #: places contiguous claims (:meth:`set_regions`)
         self.addr_regions: Dict[str, List[tuple]] = {}
@@ -746,6 +756,19 @@ class Activation:
         #: (space, addr, size, stim, type): who owned a region a late write
         #: hits. Bounded: only for attribution (:meth:`owners`)
         self.addr_history: Deque[tuple] = deque(maxlen=64)
+        #: bug 29: an allocation a buffer object carries past its claimer
+        #: (LRM 24.8.5, Table 29): id(ledger entry) -> [space, entry, holders]
+        #: (each object carrying it, and each bound consumer waiting for
+        #: it); released when the last lets go
+        self.addr_refs: Dict[int, list] = {}
+        #: id(buffer object) -> the allocations it carries, (space, entry)
+        self.obj_allocs: Dict[int, List[tuple]] = {}
+        #: id(buffer object) -> [consumers running, consumers completed]
+        self.obj_users: Dict[int, List[int]] = {}
+        #: node -> the carrying objects it picked: (input ref, pool, object)
+        self.node_objs: Dict[int, List[tuple]] = {}
+        #: input node -> (input ref, space, entry) a bound producer passed it
+        self.bound_allocs: Dict[int, List[tuple]] = {}
         #: buffer pool id -> times picked -> the objects completed actions
         #: output to it that were picked that many times: [values, times
         #: picked, index in its list]
@@ -1056,24 +1079,111 @@ class Activation:
             rel = self.released.setdefault(pid, {})
             if rel.get(key, -1) < h[4]:
                 rel[key] = h[4]
+        if completed and not faults.on("skip-buffer-wait"):
+            # first: an object it outputs may carry its allocations on
+            self.publish_buffers(node, comp)
+        if completed and not faults.on("short-claim"):
+            self._carry_bound(node)
         for sp, h in self.addr_held_by.pop(node, ()):
             if h[4]:
                 continue                     # permanent: never released
-            self.addr_live[sp].remove(h)
-            self.addr_history.append((sp, h[2], h[3], h[6], h[7]))
-            key = (h[0], h[1], h[2], h[3])
-            rel = self.addr_released.setdefault(sp, {})
-            if rel.get(key, -1) < h[5]:
-                rel[key] = h[5]
+            if id(h) in self.addr_refs:
+                continue                     # carried on (bug 29)
+            # (a claim an output carries that no object or bind took has no
+            # consumer: it ends with its claimer, LRM Table 29)
+            self._addr_release(sp, h, node)
+        for _, pid, obj in self.node_objs.pop(node, ()):
+            self._obj_done(pid, obj, node, completed)
+        for _, sp, h in self.bound_allocs.pop(node, ()):
+            self._addr_drop(sp, h, node)
         if self.state_live.pop(node, None) is not None and self.state_waiters:
             self.waking += self.state_waiters
             self.state_waiters = []
         if not completed:
             return
-        if not faults.on("skip-buffer-wait"):
-            self.publish_buffers(node, comp)
         if not faults.on("race-state"):
             self.publish_states(node, comp)
+
+    # -- allocations carried by buffer objects (bug 29) ----------------------
+
+    def _addr_release(self, sp: str, h: list, node: int) -> None:
+        """Ledger entry *h* of space *sp* is released, its last holder
+        *node* ending: later claims concurrent with *node* or its claimer
+        still keep out of it (as :meth:`_apart`)."""
+        self.addr_live[sp].remove(h)
+        self.addr_history.append((sp, h[2], h[3], h[6], h[7]))
+        rel = self.addr_released.setdefault(sp, {})
+        key = (h[0], h[1], h[2], h[3])
+        if rel.get(key, -1) < h[5]:
+            rel[key] = h[5]
+        if node != h[0]:
+            key = (node, self.by_site[node], h[2], h[3])
+            if rel.get(key, -1) < self.clock:
+                rel[key] = self.clock
+
+    def _addr_hold(self, sp: str, h: list) -> None:
+        r = self.addr_refs.get(id(h))
+        if r is None:
+            self.addr_refs[id(h)] = [sp, h, 1]
+        else:
+            r[2] += 1
+
+    def _addr_drop(self, sp: str, h: list, node: int) -> None:
+        r = self.addr_refs[id(h)]
+        r[2] -= 1
+        if r[2] == 0:
+            del self.addr_refs[id(h)]
+            if any(x is h for x in self.addr_live.get(sp, ())) and not any(
+                    x is h for _, x in self.addr_held_by.get(h[0], ())):
+                self._addr_release(sp, h, node)
+
+    def _input_allocs(self, node: int, ref: str) -> List[tuple]:
+        """The allocations *node*'s buffer input *ref* carries to it."""
+        out = [a for r, pid, obj in self.node_objs.get(node, ()) if r == ref
+               for a in self.obj_allocs.get(id(obj), ())]
+        out += [(sp, h) for r, sp, h in self.bound_allocs.get(node, ()) if r == ref]
+        return out
+
+    def _output_allocs(self, node: int, ref: str) -> List[tuple]:
+        """The allocations *node*'s buffer output *ref* carries: its claims
+        in it or whose handle is stored in it, and those of the inputs whose
+        handles are (LRM 24.8.5)."""
+        mine = {i for i, r in self.t.addr_carry[node] if r == ref}
+        out = [(sp, h) for sp, h in self.addr_held_by.get(node, ())
+               if h[8] in mine and not h[4]]
+        for i, o in self.t.flow_carry[node]:
+            if o == ref:
+                out += [a for a in self._input_allocs(node, i) if a not in out]
+        return out
+
+    def _carry_bound(self, node: int) -> None:
+        """*node* ends: each consumer ``bind`` ties to an output carrying
+        allocations holds them until it ends."""
+        for oref, inode, iref in self.t.carry_binds[node]:
+            for sp, h in self._output_allocs(node, oref):
+                self._addr_hold(sp, h)
+                self.bound_allocs.setdefault(inode, []).append((iref, sp, h))
+
+    def _obj_done(self, pid: int, obj: list, node: int, completed: bool) -> None:
+        """A consumer (*node*) of carrying buffer object *obj* ends. Once
+        one has completed and none is running, the object is retired: no
+        later input picks it (its memory may be reused), and the allocations
+        it carries are let go."""
+        u = self.obj_users[id(obj)]
+        u[0] -= 1
+        if completed:
+            u[1] += 1
+        if u[0] or not u[1]:
+            return
+        objs = self.outputs.get(pid, {}).get(obj[1], [])
+        if obj[2] < len(objs) and objs[obj[2]] is obj:
+            last = objs.pop()
+            if last is not obj:
+                objs[obj[2]] = last
+                last[2] = obj[2]
+        del self.obj_users[id(obj)]
+        for sp, h in self.obj_allocs.pop(id(obj), ()):
+            self._addr_drop(sp, h, node)
 
     def _state_refs(self, node: int, comp) -> List[tuple]:
         """*node*'s state references as ``(pool, writes)``: its state
@@ -1158,6 +1268,13 @@ class Activation:
             pid = _pool_for(w.pools, comp)
             fresh = self.outputs.setdefault(pid, {}).setdefault(0, [])
             fresh.append([tuple(self.obj.get_field(s) for s in w.src), 0, len(fresh)])
+            allocs = self._output_allocs(node, w.ref) if not faults.on("short-claim") else ()
+            if allocs:
+                # bug 29: the object carries them until its consumers end
+                self.obj_allocs[id(fresh[-1])] = allocs
+                self.obj_users[id(fresh[-1])] = [0, 0]
+                for sp, h in allocs:
+                    self._addr_hold(sp, h)
             if plan is not None:
                 fresh[-1].append(plan.flow_out(
                     "buffer", self._pool_name(pid), self.occ[node],
@@ -1286,7 +1403,7 @@ class Activation:
                 addr = g(a)
             h = [node, self.by_site[node], addr, g(sz),
                  bool(g(perm)) if perm is not None else False, self.clock,
-                 stim, self.t.nodes[node].type_qname]
+                 stim, self.t.nodes[node].type_qname, i]
             self.addr_live.setdefault(sp, []).append(h)
             self.addr_held_by.setdefault(node, []).append((sp, h))
 
@@ -1484,7 +1601,15 @@ class Activation:
                           for s, val in zip(pk.slots, obj[0]) if s in var_of]
                 if self._attempt(node, cone, blob, pins + extra, seed,
                                  enabled=enabled):
+                    # every leaf is the object's, also those no constraint
+                    # reads (a handle its producer's exec set; bug 29)
+                    for s, val in zip(pk.slots, obj[0]):
+                        self.obj.set_field(s, val)
                     self._picked(pid, obj)
+                    if id(obj) in self.obj_users:
+                        # bug 29: it holds the object's allocations while it runs
+                        self.obj_users[id(obj)][0] += 1
+                        self.node_objs.setdefault(node, []).append((pk.ref, pid, obj))
                     if len(obj) > 3 and self.occ[node] is not None:
                         self.plan.consume(obj[3], self.occ[node])
                     break
