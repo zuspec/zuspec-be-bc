@@ -2496,7 +2496,8 @@ def _call_type(ctx: CoroCtx, e) -> T:
     fn = (_action_function(ctx, name, scope)
           or (None if _import_first(ctx, name, scope)
               else _lookup_function(ctx, name, scope, comp)))
-    decl = ctx.lowerer.imports.get(name) if scope == "self" and fn is None else None
+    decl = (ctx.lowerer.imports.get(name)
+            if scope in ("self", "pkg") and fn is None else None)
     if fn is None and decl is None:
         lt = _library_type(ctx, name, scope, comp)
         if lt is not None:
@@ -2548,7 +2549,9 @@ def _call(ctx: CoroCtx, e) -> Tuple[Optional[int], Optional[T]]:
     if afn is not None:
         return _inline(ctx, afn, e, action=True)
     fn = None if _import_first(ctx, name, scope) else _lookup_function(ctx, name, scope, comp)
-    if fn is None and scope == "self" and name in ctx.lowerer.imports:
+    # An import is `self.f` called unqualified, and `pkg::f` called by its
+    # qualified name: the front end names the import either way (ast2ir).
+    if fn is None and scope in ("self", "pkg") and name in ctx.lowerer.imports:
         return _import_call(ctx, name, e)
     if fn is None:
         lib = _library_call(ctx, name, scope, comp, e)
