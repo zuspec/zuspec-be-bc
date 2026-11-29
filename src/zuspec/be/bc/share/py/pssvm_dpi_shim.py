@@ -163,6 +163,9 @@ class Engine:
 
     #: load options pyvm knows (``zsp_rt_bc::load``'s ``opts``)
     OPTIONS = ("root", "platform", "seed")
+    #: APIs whose imports this engine serves itself, outside the import API
+    #: a host implements (``import_hash``); a subclass names its own
+    HOST_APIS: tuple = ()
 
     def load(self, path: str, opts: str = "") -> int:
         """Load image ``path`` (``_load_image``) and construct its tree
@@ -933,6 +936,38 @@ class Engine:
         image has none."""
         h = getattr(getattr(self.session, "model", None), "api_hash", 0)
         return f"{h:016x}" if h else ""
+
+    def import_hash(self) -> str:
+        """The current root's import-API hash (``model.import_hash_of``,
+        less :attr:`HOST_APIS`) as 16 hex digits; "" when the image does not
+        carry its imports' signatures (a release image)."""
+        from zuspec.be.bc.model import import_hash_of
+        m = getattr(self.session, "model", None)
+        if m is None or (getattr(m, "import_names", None) and not m.imports):
+            return ""
+        return f"{import_hash_of(m.imports or {}, m.apis, self.HOST_APIS):016x}"
+
+    def import_sigs(self) -> str:
+        """The current root's import API, each import as ``"<qname>
+        <signature hash>"`` (``model.import_sigs_of``, less
+        :attr:`HOST_APIS`), joined by ``;``; "" when the image does not
+        carry its imports' signatures. What a host diffs against its own
+        list when ``import_hash`` differs."""
+        from zuspec.be.bc.model import import_sigs_of
+        m = getattr(self.session, "model", None)
+        if m is None or (getattr(m, "import_names", None) and not m.imports):
+            return ""
+        return ";".join(f"{q} {h}" for q, h in
+                        import_sigs_of(m.imports or {}, m.apis,
+                                       self.HOST_APIS).items())
+
+    def entry_hash(self, sym: str) -> str:
+        """Entry ``sym``'s signature hash (``model.entry_hash_of``) as 16
+        hex digits; "" when the current root has no such entry."""
+        from zuspec.be.bc.model import entry_hash_of
+        m = getattr(self.session, "model", None)
+        e = (m.entries or {}).get(sym) if m is not None else None
+        return f"{entry_hash_of(sym, e):016x}" if e is not None else ""
 
     def instance_type(self, i: int) -> str:
         """The component type of instance ``i`` (``instance_path``); ""

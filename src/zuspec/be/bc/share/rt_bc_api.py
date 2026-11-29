@@ -373,8 +373,22 @@ METHODS: List[M] = [
       "pre-order (0 is the root: \"\"). `instance_type` ends the list.",
       refuse="\"\""),
     M("api_hash", "string", _p(),
-      "The current root's API hash (`%016x`), what a package generated from "
-      "the image (`pssc sv-api`) was built against; \"\" when unknown.",
+      "The current root's API hash (`%016x`): every entry and import "
+      "signature, what a reload must keep; \"\" when unknown.",
+      refuse="\"\""),
+    M("import_hash", "string", _p(),
+      "The current root's import-API hash (`%016x`): each user import's "
+      "qualified name and signature, what a package generated from the "
+      "image (`pssc sv-api`) implements; \"\" when unknown.",
+      refuse="\"\""),
+    M("import_sigs", "string", _p(),
+      "The current root's import API as `<qname> <signature hash>` per "
+      "import, joined by `;`: what a host diffs its own against to name "
+      "the imports that differ when `import_hash` does; \"\" when unknown.",
+      refuse="\"\""),
+    M("entry_hash", "string", _p("string sym"),
+      "Entry `sym`'s signature hash (`%016x`), what a typed method for it "
+      "was generated against; \"\" when the root has no such entry.",
       refuse="\"\""),
     M("instance_type", "string", _p("int i"),
       "The component type of instance `i`; \"\" past the last.",
