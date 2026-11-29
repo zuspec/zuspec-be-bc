@@ -57,16 +57,18 @@ class SeedStream:
         return self.state
 
     def next_below(self, n: int) -> int:
-        """Return a draw in ``[0, n)``.
+        """Return a draw in ``[0, n)``: ``floor(raw * n / 2**64)``, the high
+        bits of the 64-bit product (multiply-shift).
 
-        M1 uses modulo reduction. The modest modulo bias is accepted on purpose:
-        the contract this module owns is *reproducibility*, not statistical
-        quality (constraint randomness is the solver's job). Documented in the
-        spec so a later, less-biased mapping is a conscious versioned change.
+        It reads the draw's *high* bits. Bit k of a power-of-two-modulus LCG
+        has period ``2**(k+1)``, so the old ``raw % n`` (the low bits) made a
+        two-way choice alternate and a weighted SELECT whose weights sum to 4
+        repeat every 4 draws (pssc bugs 20, E3b). The C engine
+        (``zbc_interp.c`` ``zbc_below``) computes the same value bit for bit.
         """
         if n <= 0:
             raise ValueError(f"n must be positive, got {n}")
-        return self.next_raw() % n
+        return (self.next_raw() * n) >> 64
 
     def fork(self, index: int) -> "SeedStream":
         """Return a child stream for branch/child ``index`` (parent unchanged)."""

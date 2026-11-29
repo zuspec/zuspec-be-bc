@@ -25,10 +25,14 @@ state' = (state * 6364136223846793005 + 1442695040888963407)  mod 2**64
 
 - A `SeedStream` is created from the user-supplied root seed `S0`.
 - Each draw calls `next_raw()` = one LCG step, returning the new 64-bit state.
-- A bounded draw is `next_below(n) = next_raw() % n`. The modest modulo bias is
-  **accepted on purpose** in M1: the contract here is *reproducibility*, not
-  statistical quality (constraint randomness is the solver's job, §4). Changing
-  this mapping is a conscious, versioned change.
+- A bounded draw is `next_below(n) = floor(next_raw() * n / 2**64)`: the high
+  64 bits of the 128-bit product (multiply-shift). It reads the draw's high
+  bits; bit k of this LCG has period `2**(k+1)`, so the earlier
+  `next_raw() % n` (its low bits) made every two-way choice alternate and a
+  SELECT whose weights sum to a small power of two a fixed rotation. A slight
+  bias remains (at most `n / 2**64`); the contract is *reproducibility*, and
+  constraint randomness is the solver's job (§4). Changing this mapping is a
+  conscious, versioned change.
 
 ## 2. Seed forking (child coroutines / PAR branches)
 
