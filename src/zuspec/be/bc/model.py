@@ -443,10 +443,12 @@ def blob_specs(blob: bytes):
     """The ``(width, signed)`` of each var id (None where no var is declared)
     and the ``(elem width, signed, rand)`` of each array id of a dv-solve
     problem blob (dvs_problem.h: header, then the pool its VarSpec and
-    ArraySpec lists live in; offsets are from the pool)."""
-    hdr = struct.unpack_from("<30I", blob, 0)
+    ArraySpec lists live in; offsets are from the pool). Format 7 added the
+    before and array-export lists to the header, moving the pool from byte
+    104 to byte 120."""
+    hdr = struct.unpack_from("<26I", blob, 0)
     n_vars, vars_head, n_arrays, arrays_head = hdr[2], hdr[5], hdr[16], hdr[17]
-    pool, null = 26 * 4, 0xFFFFFFFF
+    pool, null = (120 if hdr[1] >= 7 else 104), 0xFFFFFFFF
     specs: list = [None] * n_vars
     off = vars_head
     while off != null:
