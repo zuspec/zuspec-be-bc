@@ -204,6 +204,9 @@ class ProcState:
     loops: List[_Loop] = dc.field(default_factory=list)
     fns: List[_Fn] = dc.field(default_factory=list)
     exec_kind: str = "body"
+    #: the struct_fields paths that name a sub-action (through its handle),
+    #: not an attribute of this action's own
+    handles: set = dc.field(default_factory=set)
     #: One scope per exec kind, shared by every ScExecBlock of that kind: an
     #: exec body split at a blocking import is still one scope (20.1).
     exec_scopes: Dict[str, Dict[str, _Var]] = dc.field(default_factory=dict)
@@ -283,9 +286,26 @@ def _index_handles(st: ProcState, own, subtree) -> None:
     for name, leaves in groups.items():
         if name in st.struct_fields:
             continue
+        st.handles.add(name)
         st.struct_fields[name] = _Place(
             StructT(tuple((p, t) for p, _, t in leaves)),
             [("field", slot) for _, slot, _ in leaves])
+
+
+def _sub_action_place(ctx: CoroCtx, name: str, e) -> _Place:
+    """Sub-action *name*'s place. A compound's pre_solve and post_solve run
+    before its activity, while every action handle is uninitialized, so
+    reading a sub-action's attributes there is illegal (13.4.8, 13.4.12 a):
+    refused, rather than reading the slot's initial value."""
+    st = proc_state(ctx)
+    if name in st.handles and st.exec_kind in ("pre_solve", "post_solve"):
+        raise PssSemanticError(
+            f"exec {st.exec_kind} reads sub-action {name!r}, whose handle is "
+            f"uninitialized there: a compound's solve-exec blocks run before "
+            f"its activity traverses its sub-actions (13.4.8, 13.4.12). Read "
+            f"it in the sub-action's own post_solve, or in a later action's "
+            f"exec", loc=_loc(e))
+    return st.struct_fields[name]
 
 
 # --------------------------------------------------------------------------- #
@@ -1890,7 +1910,7 @@ def _place(ctx: CoroCtx, e) -> Optional[_Place]:
         st = proc_state(ctx)
         if _in_comp_fn(st) or name not in st.struct_fields:
             return None
-        p = st.struct_fields[name]
+        p = _sub_action_place(ctx, name, e)
         if p is None:
             raise LoweringError(f"attribute {name!r} holds a field of a type bc "
                                 f"does not support", loc=_loc(e))
@@ -1909,7 +1929,7 @@ def _place(ctx: CoroCtx, e) -> Optional[_Place]:
         st = proc_state(ctx)
         name = "%s[%d]" % (e.value.attr, e.slice.value)
         if not _in_comp_fn(st) and name in st.struct_fields:
-            return st.struct_fields[name]
+            return _sub_action_place(ctx, name, e)
     if isinstance(e, E.ExprSubscript):
         base = _place(ctx, e.value)
         if base is None:
@@ -4668,6 +4688,10 @@ def lower_stmt(ctx: CoroCtx, stmt) -> None:
         _lower_stmt(ctx, stmt)
         if ctx.lowerer.debug and ctx.stmts[-1][0] == len(ctx.code):
             ctx.emit(Op.NOP)
+    except LoweringError as ex:
+        if ex.loc is None:
+            ex.loc = _loc(stmt)     # a refusal says where: its statement
+        raise
     finally:
         ctx.cur_src_ref = saved
 
