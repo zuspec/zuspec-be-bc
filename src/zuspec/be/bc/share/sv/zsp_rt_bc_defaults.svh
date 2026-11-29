@@ -104,6 +104,18 @@
       refuse("api_hash");
       return "";
     endfunction
+    virtual function string import_hash();
+      refuse("import_hash");
+      return "";
+    endfunction
+    virtual function string import_sigs();
+      refuse("import_sigs");
+      return "";
+    endfunction
+    virtual function string entry_hash(string sym);
+      refuse("entry_hash");
+      return "";
+    endfunction
     virtual function string instance_type(int i);
       refuse("instance_type");
       return "";

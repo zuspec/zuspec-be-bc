@@ -82,9 +82,20 @@ interface class zsp_rt_bc_if;
   // The path of component instance `i` of the current root's tree, in
   // pre-order (0 is the root: ""). `instance_type` ends the list.
   pure virtual function string instance_path(int i);
-  // The current root's API hash (`%016x`), what a package generated from the
-  // image (`pssc sv-api`) was built against; "" when unknown.
+  // The current root's API hash (`%016x`): every entry and import signature,
+  // what a reload must keep; "" when unknown.
   pure virtual function string api_hash();
+  // The current root's import-API hash (`%016x`): each user import's
+  // qualified name and signature, what a package generated from the image
+  // (`pssc sv-api`) implements; "" when unknown.
+  pure virtual function string import_hash();
+  // The current root's import API as `<qname> <signature hash>` per import,
+  // joined by `;`: what a host diffs its own against to name the imports that
+  // differ when `import_hash` does; "" when unknown.
+  pure virtual function string import_sigs();
+  // Entry `sym`'s signature hash (`%016x`), what a typed method for it was
+  // generated against; "" when the root has no such entry.
+  pure virtual function string entry_hash(string sym);
   // The component type of instance `i`; "" past the last.
   pure virtual function string instance_type(int i);
   // The id of API `name` ("mem", an import API's name); -1 (`error(0)`) if

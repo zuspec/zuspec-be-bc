@@ -91,6 +91,9 @@ package zsp_rt_bc_pkg;
 
       pure virtual function string instance_path(input int i);
       pure virtual function string api_hash();
+      pure virtual function string import_hash();
+      pure virtual function string import_sigs();
+      pure virtual function string entry_hash(input string sym);
       pure virtual function string instance_type(input int i);
       pure virtual function int api_id(input string name);
       pure virtual function int missing_links(input string linked);
@@ -433,6 +436,37 @@ package zsp_rt_bc_pkg;
           pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
           pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
           __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "api_hash", __args);
+          __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function string import_hash();
+          pyhdl_if::PyObject __res;
+          string __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "import_hash", __args);
+          __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function string import_sigs();
+          pyhdl_if::PyObject __res;
+          string __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "import_sigs", __args);
+          __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function string entry_hash(input string sym);
+          pyhdl_if::PyObject __res;
+          string __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(1);
+          void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyUnicode_FromString(sym)));
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "entry_hash", __args);
           __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
           pyhdl_if::PyGILState_Release(state);
           return __ret;
@@ -992,6 +1026,20 @@ package zsp_rt_bc_pkg;
   class zsp_rt_bc extends zsp_rt_bc_base;
     protected ZspRtBcPy_exp_impl py;
 
+    // The Python host; null (and why, on stdout) when it cannot be
+    // made. Not $fatal: a build with assertions off (Verilator's
+    // --no-assert) drops it, and pyhdl-if's own $finish lets the
+    // null object run on.
+    protected static function ZspRtBcPy_exp_impl py_new();
+      ZspRtBcPy_exp_impl py = new();
+      if (py.m_obj != null) return py;
+      $display("%s", {"PSSVM-ERROR: cannot construct the Python host ",
+                "(pssvm_dpi_shim.ZspRtBcPy; the Python error is above). ",
+                "If the module is not found, put its directory on ",
+                "PYTHONPATH: `pssc sv-pssvm-path --py` prints it."});
+      return null;
+    endfunction
+
     // Load image `img` and construct its tree; null (and why, on
     // stdout) on failure.
     static function zsp_rt_bc load(string img, string opts = "");
@@ -1001,7 +1049,8 @@ package zsp_rt_bc_pkg;
       // under SV, pyvm keeps the register fake unless told (platform=)
       if (!zsp_rt_bc_str_has({",", opts}, ",platform="))
         opts = {opts, opts == "" ? "" : ",", "platform=fake"};
-      e.py = new();
+      e.py = py_new();
+      if (e.py == null) return null;
       if (e.py.load(img, opts) != 0) begin
         $display("PSSVM-ERROR: load %s: %s", img, e.py.error(0));
         return null;
@@ -1014,8 +1063,8 @@ package zsp_rt_bc_pkg;
     // without loading it ("" when it cannot be read): what names an
     // engine before its load options are known.
     static function string image_root(string img);
-      ZspRtBcPy_exp_impl py = new();
-      return py.image_root(img);
+      ZspRtBcPy_exp_impl py = py_new();
+      return (py == null) ? "" : py.image_root(img);
     endfunction
 
     virtual function string impl();
@@ -1294,6 +1343,21 @@ package zsp_rt_bc_pkg;
     virtual function string api_hash();
       sync();
       return py.api_hash();
+    endfunction
+
+    virtual function string import_hash();
+      sync();
+      return py.import_hash();
+    endfunction
+
+    virtual function string import_sigs();
+      sync();
+      return py.import_sigs();
+    endfunction
+
+    virtual function string entry_hash(string sym);
+      sync();
+      return py.entry_hash(sym);
     endfunction
 
     virtual function string instance_type(int i);

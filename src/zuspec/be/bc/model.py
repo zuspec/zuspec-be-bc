@@ -32,7 +32,7 @@ import dataclasses as dc
 import enum
 import json
 import struct
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .abi.value import ABI_ID, ScalarType, ArrayType, StructType, ValueType
 from .abi.codec import const_pool_record, decode_scalar
@@ -795,6 +795,88 @@ def api_hash_of(entries: Dict[str, "EntryPoint"], imports: Dict[str, dict]) -> i
     if exported:
         api["exported"] = exported
     h = _fnv1a64(json.dumps(api, sort_keys=True, separators=(",", ":")).encode())
+    return h or 1
+
+
+#: the parts of an import's signature a host implements it by; never its
+#: fn_id or API id, which number the image's tables and move between builds
+_IMPORT_API_KEYS = ("blocking", "target", "solve", "arg_types", "ret_type",
+                    "ret_types", "string_at", "params", "returns")
+
+
+def import_api_of(imports: Dict[str, dict], apis: Optional[List[dict]] = None,
+                  exclude: Sequence[str] = ()) -> Dict[str, dict]:
+    """The imports a host implements, by qualified name: every user import
+    the image declares (whether or not its code reaches it), less the
+    builtin APIs and the APIs named in ``exclude`` (ones the host serves
+    itself, such as a test runner's)."""
+    kind = {a["id"]: a.get("kind") for a in apis or ()}
+    name = {a["id"]: a.get("name") for a in apis or ()}
+    out = {}
+    for n, d in imports.items():
+        api = d.get("api")
+        if api is not None and (kind.get(api) == "builtin" or name.get(api) in exclude):
+            continue
+        out[d.get("qname") or n] = d
+    return out
+
+
+def import_hash_of(imports: Dict[str, dict], apis: Optional[List[dict]] = None,
+                   exclude: Sequence[str] = ()) -> int:
+    """FNV-1a/64 of the image's import API (:func:`import_api_of`): each
+    import's qualified name and signature, sorted. What a host's
+    implementation of the imports (a package ``pssc sv-api`` generated) is
+    bound to: an image that adds or changes actions but declares the same
+    imports keeps it. Nonzero."""
+    api = [[q, {k: d[k] for k in _IMPORT_API_KEYS if k in d}]
+           for q, d in sorted(import_api_of(imports, apis, exclude).items())]
+    h = _fnv1a64(json.dumps(api, sort_keys=True, separators=(",", ":")).encode())
+    return h or 1
+
+
+def import_sig_hash_of(d: dict) -> int:
+    """FNV-1a/64 of one import's signature (the :data:`_IMPORT_API_KEYS` of
+    its IMPORT row), without its name. With the qualified name, what a host
+    checks a single import by, so a mismatch of :func:`import_hash_of` can
+    name the imports that differ. Nonzero."""
+    sig = {k: d[k] for k in _IMPORT_API_KEYS if k in d}
+    h = _fnv1a64(json.dumps(sig, sort_keys=True, separators=(",", ":")).encode())
+    return h or 1
+
+
+def import_sigs_of(imports: Dict[str, dict], apis: Optional[List[dict]] = None,
+                   exclude: Sequence[str] = ()) -> Dict[str, str]:
+    """The import API (:func:`import_api_of`) as qualified name -> signature
+    hash (:func:`import_sig_hash_of`, 16 hex digits)."""
+    return {q: f"{import_sig_hash_of(d):016x}"
+            for q, d in sorted(import_api_of(imports, apis, exclude).items())}
+
+
+def import_mismatch(image: Dict[str, str], served: Dict[str, str]) -> List[str]:
+    """What keeps a host that serves ``served`` (qualified name -> signature
+    hash, a generated package's) from serving an image that declares
+    ``image``: each import the image declares that the host does not serve,
+    or serves with another signature, as ``"<qname> (not served)"`` or
+    ``"<qname> (signature differs)"``. Empty when the host serves the image;
+    an import the host serves and the image does not declare is no
+    mismatch."""
+    out = []
+    for q, h in sorted(image.items()):
+        if q not in served:
+            out.append(f"{q} (not served)")
+        elif served[q] != h:
+            out.append(f"{q} (signature differs)")
+    return out
+
+
+def entry_hash_of(sym: str, e: "EntryPoint") -> int:
+    """FNV-1a/64 of one entry's signature: its symbol, kind, component type,
+    parameters, result and fixed fields. What a typed method for that entry
+    (``pssc sv-api``'s per exported action) is bound to, so an image may add
+    entries without breaking a package generated before. Nonzero."""
+    sig = [sym, e.kind, e.comp_type, [[n, d] for n, d in e.params], e.returns,
+           list(getattr(e, "fixed", []) or [])]
+    h = _fnv1a64(json.dumps(sig, sort_keys=True, separators=(",", ":")).encode())
     return h or 1
 
 
