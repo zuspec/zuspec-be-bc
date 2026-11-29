@@ -1026,6 +1026,20 @@ package zsp_rt_bc_pkg;
   class zsp_rt_bc extends zsp_rt_bc_base;
     protected ZspRtBcPy_exp_impl py;
 
+    // The Python host; null (and why, on stdout) when it cannot be
+    // made. Not $fatal: a build with assertions off (Verilator's
+    // --no-assert) drops it, and pyhdl-if's own $finish lets the
+    // null object run on.
+    protected static function ZspRtBcPy_exp_impl py_new();
+      ZspRtBcPy_exp_impl py = new();
+      if (py.m_obj != null) return py;
+      $display("%s", {"PSSVM-ERROR: cannot construct the Python host ",
+                "(pssvm_dpi_shim.ZspRtBcPy; the Python error is above). ",
+                "If the module is not found, put its directory on ",
+                "PYTHONPATH: `pssc sv-pssvm-path --py` prints it."});
+      return null;
+    endfunction
+
     // Load image `img` and construct its tree; null (and why, on
     // stdout) on failure.
     static function zsp_rt_bc load(string img, string opts = "");
@@ -1035,7 +1049,8 @@ package zsp_rt_bc_pkg;
       // under SV, pyvm keeps the register fake unless told (platform=)
       if (!zsp_rt_bc_str_has({",", opts}, ",platform="))
         opts = {opts, opts == "" ? "" : ",", "platform=fake"};
-      e.py = new();
+      e.py = py_new();
+      if (e.py == null) return null;
       if (e.py.load(img, opts) != 0) begin
         $display("PSSVM-ERROR: load %s: %s", img, e.py.error(0));
         return null;
@@ -1048,8 +1063,8 @@ package zsp_rt_bc_pkg;
     // without loading it ("" when it cannot be read): what names an
     // engine before its load options are known.
     static function string image_root(string img);
-      ZspRtBcPy_exp_impl py = new();
-      return py.image_root(img);
+      ZspRtBcPy_exp_impl py = py_new();
+      return (py == null) ? "" : py.image_root(img);
     endfunction
 
     virtual function string impl();
