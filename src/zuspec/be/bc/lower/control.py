@@ -147,25 +147,54 @@ def _lower_dowhile(ctx: CoroCtx, s: SC.ScLoop) -> None:
     ctx.emit(Op.BRZ, (ez, top))
 
 
-def lower_match(ctx: CoroCtx, s: SC.ScMatch) -> None:
-    """``match (subject) { p0: b0; p1: b1; default: bd }`` -> a compare/BRZ chain.
+def _choice_pred(ctx: CoroCtx, subj: int, st_, pat) -> int:
+    """A 0/1 register for 'the subject is in match choice *pat*': an
+    ``open_range_list`` (``ExprRangeList``: ``[v]``, ``[a, b]``, ``[a..b]``,
+    8.5.9.1), or a single value. Compared at the merged type of subject and
+    bound, as an exec block's ``match`` is."""
+    from .procedural import _match_cmp, _op
+    items = pat.ranges if isinstance(pat, E.ExprRangeList) else [pat]
+    acc = None
+    for it in items:
+        if isinstance(it, E.ExprRange):
+            if it.upper is None:
+                r = _match_cmp(ctx, Op.CMP_EQ, subj, st_, it.lower)
+            elif it.lower is None:
+                r = _match_cmp(ctx, Op.CMP_LE, subj, st_, it.upper)
+            else:
+                r = _op(ctx, Op.AND, _match_cmp(ctx, Op.CMP_GE, subj, st_, it.lower),
+                        _match_cmp(ctx, Op.CMP_LE, subj, st_, it.upper))
+        else:
+            r = _match_cmp(ctx, Op.CMP_EQ, subj, st_, it)
+        acc = r if acc is None else _op(ctx, Op.OR, acc, r)
+    if acc is None:
+        raise LoweringError("a match choice with an empty range list",
+                            loc=getattr(pat, "loc", None))
+    return acc
 
-    The subject is evaluated once; each non-default case compares it for equality
-    and branches over its body on a miss. A default case (``pattern is None``) runs
-    when no pattern matched. Cases are tried in declaration order.
+
+def lower_match(ctx: CoroCtx, s: SC.ScMatch) -> None:
+    """``match (subject) { [r0]: b0; [r1]: b1; default: bd }`` (LRM 11.4.6) ->
+    a compare/BRZ chain.
+
+    The subject is evaluated once; each non-default choice tests it against
+    its open_range_list and branches over its body on a miss. A default
+    choice (``pattern is None``) runs when no choice matched; with no
+    default, no match is an error (11.4.6 g). Choices are tried in
+    declaration order: where several match, the first runs (11.4.6 d asks
+    for a random one of them; overlapping choices are not randomized yet).
     """
     if not s.cases:
         return
-    subj = eval_expr(ctx, s.subject)
+    from .procedural import ev, _runtime_error
+    subj, st_ = ev(ctx, s.subject)
     default = None
     end_jumps = []
     for case in s.cases:
         if case.pattern is None:
             default = case          # run only if nothing else matched
             continue
-        pat = eval_expr(ctx, case.pattern)
-        eq = ctx.new_reg()
-        ctx.emit(Op.CMP_EQ, (eq, subj, pat))
+        eq = _choice_pred(ctx, subj, st_, case.pattern)
         miss = ctx.emit(Op.BRZ, (eq, 0))   # skip this body if subject != pattern
         ctx.scope_enter(getattr(case, "scope", None))
         _lower_body(ctx, case.body)
@@ -174,6 +203,9 @@ def lower_match(ctx: CoroCtx, s: SC.ScMatch) -> None:
     if default is not None:
         ctx.scope_enter(getattr(default, "scope", None))
         _lower_body(ctx, default.body)
+    else:
+        _runtime_error(ctx, "match: no choice matches and there is no "
+                            "default (LRM 11.4.6 g)")
     for j in end_jumps:
         _patch_target(ctx, j, len(ctx.code))
 
