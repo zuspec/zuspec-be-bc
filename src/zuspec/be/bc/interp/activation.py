@@ -874,44 +874,40 @@ class Activation:
         out at random among the branches that use their pool (M9a7b: also
         to one whose only locker of it is an inferred producer, which is not
         probed: it runs only if picked, and a lock its branch cannot get
-        keeps it from being picked). A branch whose
-        probe finds nothing locks more than is left: an error, not a wait
+        keeps it from being picked). A branch whose probe finds nothing is
+        probed first next time (bug 27: an earlier branch may have drawn the
+        instance its constraints need); one that finds nothing when probed
+        first locks more than is left: an error, not a wait
         (LRM 11.3.4, the resource rules for concurrent actions)."""
         import random
         t = self.t
         par = t.par[scope]
         rng = random.Random(seed)
-        reserved: Dict[int, int] = {}
-        fps: List[Dict[int, int]] = []
         branch_of = {x: bi for bi, br in enumerate(par.branches) for x in br.lockers}
-        for bi, br in enumerate(par.branches):
-            mine: Dict[int, int] = {}
-            for member in br.probes:
-                if self._optional_locker(member, scope):
-                    continue     # M9a7b/M9a8c: run only if picked; reserves nothing
-                vals = self._probe(member, bi, branch_of, fps, reserved, par.shared,
-                                   seed + bi)
-                if vals is None:
-                    n = t.nodes[member]
-                    pools = ", ".join(sorted("%s@%d" % (t.pools[p].name, t.pools[p].inst)
-                                             for p in par.shared))
-                    raise ScopeUnsatError(
-                        "branch %d of a parallel cannot lock: %r (%s) has no "
-                        "instance of %s left that the other branches do not lock "
-                        "(LRM 11.3.4: concurrent claims are not serialized)"
-                        % (bi, n.path or "<root>", n.type_qname, pools))
-                cone = t.cones[t.cone_of[member]]
-                for x in br.lockers:
-                    if t.cone_of.get(x) != cone.id:
-                        continue
-                    inst = self._instance_of(x, vals)
-                    for c in t.claims[x]:
-                        pid = _pool_for(c.pools, inst)
-                        if c.lock and pid in par.shared and c.iid_slot in vals:
-                            bit = 1 << vals[c.iid_slot]
-                            mine[pid] = mine.get(pid, 0) | bit
-                            reserved[pid] = reserved.get(pid, 0) | bit
-            fps.append(mine)
+        # Bug 27: a branch probed early may take the instance a later one is
+        # constrained to. Probe again with the branch that found nothing
+        # first, the others in their order; the first order is the branches'
+        # own, so a seed that succeeded there keeps its result.
+        order = list(range(len(par.branches)))
+        tries = 2 * len(order) + 1
+        for attempt in range(tries):
+            got = self._probe_branches(scope, order, branch_of,
+                                       seed + attempt * len(order))
+            if not isinstance(got[0], int):
+                break
+            bi, member = got
+            if attempt + 1 == tries or order[0] == bi:
+                n = t.nodes[member]
+                pools = ", ".join(sorted("%s@%d" % (t.pools[p].name, t.pools[p].inst)
+                                         for p in par.shared))
+                raise ScopeUnsatError(
+                    "branch %d of a parallel cannot lock: %r (%s) has no "
+                    "instance of %s left that the other branches do not lock "
+                    "(LRM 11.3.4: concurrent claims are not serialized)"
+                    % (bi, n.path or "<root>", n.type_qname, pools))
+            order.remove(bi)
+            order.insert(0, bi)
+        fps, reserved = got
         for pid in sorted(par.shared):
             users = [i for i, br in enumerate(par.branches)
                      if pid in fps[i] or any(c.lock and pid in {q for _, q in c.pools}
@@ -926,6 +922,39 @@ class Activation:
                     u = rng.choice(users)
                     fps[u][pid] = fps[u].get(pid, 0) | 1 << i
         self.footprint[scope] = (self.entered_at[scope], fps, reserved)
+
+    def _probe_branches(self, scope: int, order: List[int], branch_of, seed: int):
+        """Probe parallel *scope*'s branches in *order*: each branch's
+        footprint and the instances reserved, or (branch, member) for the
+        first probe that finds nothing."""
+        t = self.t
+        par = t.par[scope]
+        reserved: Dict[int, int] = {}
+        fps: List[Dict[int, int]] = [{} for _ in par.branches]
+        done = set()
+        for bi in order:
+            br = par.branches[bi]
+            mine = fps[bi]
+            for member in br.probes:
+                if self._optional_locker(member, scope):
+                    continue     # M9a7b/M9a8c: run only if picked; reserves nothing
+                vals = self._probe(member, bi, branch_of, fps, reserved, par.shared,
+                                   seed + bi, done)
+                if vals is None:
+                    return bi, member
+                cone = t.cones[t.cone_of[member]]
+                for x in br.lockers:
+                    if t.cone_of.get(x) != cone.id:
+                        continue
+                    inst = self._instance_of(x, vals)
+                    for c in t.claims[x]:
+                        pid = _pool_for(c.pools, inst)
+                        if c.lock and pid in par.shared and c.iid_slot in vals:
+                            bit = 1 << vals[c.iid_slot]
+                            mine[pid] = mine.get(pid, 0) | bit
+                            reserved[pid] = reserved.get(pid, 0) | bit
+            done.add(bi)
+        return fps, reserved
 
     def _optional_locker(self, x: int, scope: int) -> bool:
         """*x* may not run in a traversal of parallel *scope*: an inferred
@@ -944,7 +973,7 @@ class Activation:
         return False
 
     def _probe(self, member: int, bi: int, branch_of, fps, reserved, shared,
-               seed) -> Optional[Dict[int, int]]:
+               seed, done=None) -> Optional[Dict[int, int]]:
         """Solve *member*'s cone as branch *bi*'s traversal of it would,
         committing nothing, and return the values by slot (None if there are
         none). A lock of a branch probed already (*fps*) takes an instance it
@@ -971,7 +1000,7 @@ class Activation:
                     pid, j = v.busy_pool, branch_of.get(v.node)
                     if pid not in shared:
                         mask = 0
-                    elif j is not None and j < bi:
+                    elif j is not None and j != bi and (j in done if done is not None else j < bi):
                         mask = ((1 << t.pools[pid].size) - 1) & ~fps[j].get(pid, 0)
                     else:
                         mask = reserved.get(pid, 0)
