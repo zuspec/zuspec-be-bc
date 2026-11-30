@@ -30,6 +30,7 @@ is exactly the unsigned 64-bit arithmetic this module had before types.
 """
 
 import contextlib
+import os
 import re
 import dataclasses as dc
 from typing import Dict, List, Optional, Tuple
@@ -4634,6 +4635,19 @@ def _message(ctx: CoroCtx, e, fail: Optional[int] = None) -> None:
                          _const(ctx, idx)))
 
 
+def _target_code_note(ctx: CoroCtx, s) -> None:
+    """A note (always printed) that a target-template exec body was skipped."""
+    loc = _loc(s)
+    where = ""
+    if loc is not None and getattr(loc, "line", None):
+        where = f"{os.path.basename(loc.file) if loc.file else '?'}:{loc.line}: "
+    text = (f"note: {where}exec body {s.lang} skipped (target-template, "
+            f"runs only in generated {s.lang})").replace("%", "%%")
+    idx = ctx.lowerer.add_message(text, [], [ctx.local_slot("$msg0")])
+    ctx.emit(Op.ST_LOCAL, (_const(ctx, 0), ctx.local_slot("$msg0")))
+    ctx.emit(Op.IMPORT, (BUILTIN_PRINT, _VOID, _const(ctx, idx)))
+
+
 def _runtime_error(ctx: CoroCtx, text: str) -> None:
     idx = ctx.lowerer.intern_string(text)
     ctx.emit(Op.IMPORT, (BUILTIN_ERROR, _VOID, _const(ctx, idx)))
@@ -4917,9 +4931,9 @@ def _lower_stmt(ctx: CoroCtx, s) -> None:
 
     if isinstance(s, S.StmtTargetCode):
         # `exec body C = """..."""` (LRM 20.5): text only a C backend runs.
-        raise LoweringError(f"a target-template exec block ({s.lang}) is not "
-                            f"supported yet by the bytecode VM",
-                            loc=_loc(s))
+        # The VM skips it, with a note each time the body runs.
+        _target_code_note(ctx, s)
+        return
 
     raise LoweringError(f"unsupported statement {_cn(s)} in bc procedural code",
                         loc=_loc(s))
