@@ -158,6 +158,9 @@ class Engine:
         #: call -> (outer call, req_id): started inside that request
         #: (``call_inside``)
         self.inside = {}
+        #: message() lines for SV, oldest first, each "<sev><text>"
+        #: (``message_pop``)
+        self.messages = []
 
     # -- set-up ------------------------------------------------------------ #
 
@@ -252,11 +255,23 @@ class Engine:
         attach = getattr(plat, "attach", None)
         if attach is not None:
             attach(model)
-        self.session = Session(model, platform=plat, events=_Events())
+        self.session = Session(model, platform=plat, events=_Events(),
+                               out=self.message)
         self.session.construct(root_type)
         self.root_type = root_type
         self.root = root
         self.run_started = False
+
+    def message(self, line: str, sev: int = 0) -> None:
+        """A ``message()`` line, kept for SV (``message_pop``) rather than
+        printed: Python's stdout is not the simulator's, so a printed line
+        lands out of order with the bench's, or inside one (bug 22)."""
+        self.messages.append(f"{sev}{line}")
+
+    def message_pop(self) -> str:
+        """The oldest line ``message`` kept, its severity digit first;
+        "" when none is left (SV's ``message_next``)."""
+        return self.messages.pop(0) if self.messages else ""
 
     def set_seed(self, seed: int) -> int:
         """Make ``seed`` the session's seed (SV ``+pssvm.seed``) and build the

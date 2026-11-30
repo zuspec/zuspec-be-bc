@@ -684,7 +684,8 @@
       plat.access(req, rdata);
     endtask
 
-    protected function void drain_messages();
+    // Print the message() lines the engine kept (plat.message), oldest first.
+    function void drain_messages();
       int sev;
       for (string m = engine.message_next(sev); m != ""; m = engine.message_next(sev))
         plat.message(sev, m);

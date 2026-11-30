@@ -127,3 +127,17 @@ def test_generic_engine_traces_a_call(tmp_path):
     e.call_end(h)
     assert e.trace("", "") == ""
     assert os.path.getsize(path) > 0
+
+
+def test_message_lines_wait_for_sv_in_order(tmp_path, capsys):
+    """A ``message()`` line is not printed by Python (its stdout is not
+    the simulator's, so lines came out of order with the bench's, bug
+    22): SV takes each one with ``message_next`` after the run that made
+    it and prints it in time order."""
+    e = shim.Engine()
+    assert e.load(_comp_image(tmp_path)) == 0, e.error(0)
+    e.session.vm.out("first")
+    e.session.vm.out("")
+    e.session.vm.out("third")
+    assert capsys.readouterr().out == ""
+    assert [e.message_pop() for _ in range(4)] == ["0first", "0", "0third", ""]
