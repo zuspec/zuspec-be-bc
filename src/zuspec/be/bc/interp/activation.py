@@ -767,6 +767,10 @@ class Activation:
         self.obj_users: Dict[int, List[int]] = {}
         #: node -> the carrying objects it picked: (input ref, pool, object)
         self.node_objs: Dict[int, List[tuple]] = {}
+        #: P1.6b: state pool id -> the allocations its current object and
+        #: its `prev` carry, [prev's, current's] (a third write releases
+        #: the oldest)
+        self.state_allocs: Dict[int, List[List[tuple]]] = {}
         #: input node -> (input ref, space, entry) a bound producer passed it
         self.bound_allocs: Dict[int, List[tuple]] = {}
         #: buffer pool id -> times picked -> the objects completed actions
@@ -1113,6 +1117,7 @@ class Activation:
             self.publish_buffers(node, comp)
         if completed and not faults.on("short-claim"):
             self._carry_bound(node)
+            self._carry_states(node, comp)
         for sp, h in self.addr_held_by.pop(node, ()):
             if h[4]:
                 continue                     # permanent: never released
@@ -1192,6 +1197,21 @@ class Activation:
             for sp, h in self._output_allocs(node, oref):
                 self._addr_hold(sp, h)
                 self.bound_allocs.setdefault(inode, []).append((iref, sp, h))
+
+    def _carry_states(self, node: int, comp: Optional[int]) -> None:
+        """*node* ends: each state object it outputs holds the allocations
+        it carries while it is its pool's current object or `prev` of it;
+        the write lets go of those of the object two writes back (P1.6b)."""
+        for w in self.t.state_writes[node]:
+            pid = _pool_for(w.pools, comp)
+            allocs = self._output_allocs(node, w.ref)
+            for sp, h in allocs:
+                self._addr_hold(sp, h)
+            kept = self.state_allocs.setdefault(pid, [])
+            kept.append(allocs)
+            if len(kept) > 2:
+                for sp, h in kept.pop(0):
+                    self._addr_drop(sp, h, node)
 
     def _obj_done(self, pid: int, obj: list, node: int, completed: bool) -> None:
         """A consumer (*node*) of carrying buffer object *obj* ends. Once
