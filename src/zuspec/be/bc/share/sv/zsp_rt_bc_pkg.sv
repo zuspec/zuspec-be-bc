@@ -168,6 +168,7 @@ package zsp_rt_bc_pkg;
       );
 
       pure virtual function string error(input int h);
+      pure virtual function string message_pop();
       pure virtual function int report(
           input int h,
           input string kind,
@@ -869,6 +870,16 @@ package zsp_rt_bc_pkg;
           pyhdl_if::PyGILState_Release(state);
           return __ret;
       endfunction
+      virtual function string message_pop();
+          pyhdl_if::PyObject __res;
+          string __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "message_pop", __args);
+          __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
       virtual function int report(input int h, input string kind, input longint unsigned t_fs, input string js);
           pyhdl_if::PyObject __res;
           int __ret;
@@ -1435,6 +1446,16 @@ package zsp_rt_bc_pkg;
       result_c.delete();
       sync();
       return py.fresh();
+    endfunction
+
+    virtual function string message_next(output int sev);
+      string m;
+      sync();
+      m = py.message_pop();
+      sev = 0;
+      if (m == "") return "";
+      sev = int'(m.getc(0)) - 48;
+      return (m.len() > 1) ? m.substr(1, m.len() - 1) : " ";
     endfunction
 
     virtual function string test_name(int i);
