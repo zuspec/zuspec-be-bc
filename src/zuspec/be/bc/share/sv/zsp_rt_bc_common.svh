@@ -525,8 +525,10 @@
       run_call(h, method != "" ? method : $sformatf("handle %0d", obj), ret, ok);
     endtask
 
-    // The run loop (design §10.3) of call `h`.
-    protected task run_call(int h, string entry, output longint unsigned ret,
+    // The run loop (design §10.3) of call `h`: a call the caller started
+    // itself (engine.call_obj), e.g. after looking at a refusal (pssvm_pkg
+    // call_irq).
+    task run_call(int h, string entry, output longint unsigned ret,
                             output bit ok);
       zsp_rt_bc_req req = new;
       process self_p = process::self();
