@@ -4915,6 +4915,12 @@ def _lower_stmt(ctx: CoroCtx, s) -> None:
         _lower_randomize(ctx, s)
         return
 
+    if isinstance(s, S.StmtTargetCode):
+        # `exec body C = """..."""` (LRM 20.5): text only a C backend runs.
+        raise LoweringError(f"a target-template exec block ({s.lang}) is not "
+                            f"supported yet by the bytecode VM",
+                            loc=_loc(s))
+
     raise LoweringError(f"unsupported statement {_cn(s)} in bc procedural code",
                         loc=_loc(s))
 
