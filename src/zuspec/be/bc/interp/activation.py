@@ -134,6 +134,9 @@ class _Witness:
     #: variable has become free again (``Activation._fast``)
     epoch: int = -1
     env: tuple = ()
+    #: :attr:`enabled` in order, made on first use (a node's solve reports
+    #: it, and sorting it per traversal made a chain O(N^2))
+    order: Optional[tuple] = None
 
 
 @dc.dataclass
@@ -309,26 +312,41 @@ class ActivationTable:
             self.node_sites[target].append(sid)
         # A block's own nested blocks (same node), for its reset.
         sub_scopes: List[List[int]] = [[] for _ in self.scopes]
+        #: scope -> the blocks of its node it is nested in, itself first
+        outer: List[List[int]] = []
         for sid, sc in enumerate(tree.scopes):
+            outer.append([sid])
             p = sc.parent
             while p is not None and tree.scopes[p].node == sc.node:
                 sub_scopes[p].append(sid)
+                outer[sid].append(p)
                 p = tree.scopes[p].parent
+        # Each list below is filled by one pass over the sites (scopes),
+        # each added to its holders': a written-out sequence of N
+        # traversals made them N^2 (cut-points.md §8 step 6).
         #: scope -> the sites in it or in its nested blocks
-        self.scope_sites: List[List[int]] = [
-            [st for st, (_, _, ssc) in enumerate(self.sites)
-             if ssc == sc or ssc in set(sub_scopes[sc])]
-            for sc in range(len(self.scopes))]
+        self.scope_sites: List[List[int]] = [[] for _ in self.scopes]
+        for st, (_, _, ssc) in enumerate(self.sites):
+            for sc in outer[ssc]:
+                self.scope_sites[sc].append(st)
         self.scope_nested = sub_scopes
-        #: node -> the sites and scopes of its subtree's activities
-        self.subtree_sites: List[List[int]] = []
-        self.subtree_scopes: List[List[int]] = []
+        #: node -> itself and the nodes above it
+        up: List[List[int]] = []
         for i in range(n):
-            sub = set(self.subtree[i])
-            self.subtree_sites.append(
-                [st for st, (owner, _, _) in enumerate(self.sites) if owner in sub])
-            self.subtree_scopes.append(
-                [sc.id for sc in tree.scopes if sc.node in sub])
+            up.append([])
+            x = i
+            while x is not None:
+                up[i].append(x)
+                x = self.nodes[x].parent
+        #: node -> the sites and scopes of its subtree's activities
+        self.subtree_sites: List[List[int]] = [[] for _ in range(n)]
+        self.subtree_scopes: List[List[int]] = [[] for _ in range(n)]
+        for st, (owner, _, _) in enumerate(self.sites):
+            for a in up[owner]:
+                self.subtree_sites[a].append(st)
+        for sc in tree.scopes:
+            for a in up[sc.node]:
+                self.subtree_scopes[a].append(sc.id)
         #: cone id -> (base blob, one blob per constraint); filled on first
         #: use, or from the image (ACT) when the constraints are not kept
         self._blobs: Dict[int, Tuple[bytes, List[bytes], set]] = {}
@@ -337,6 +355,7 @@ class ActivationTable:
         #: cone id -> its variables as a solve problem declares them (a cone
         #: with no list, whose declarations depend on nothing else)
         self._plain: Dict[int, list] = {}
+        self._arrays: Dict[int, list] = {}
         self._by_node: Dict[int, dict] = {}
         #: True solves each traversal's slice of its cone (K1, pssc
         #: cut-points.md §8 step 4). On by default (owner ruling,
@@ -621,9 +640,12 @@ class ActivationTable:
                 k.append(solve_blob_vars(self._problem(cone, (i,), only=only))
                          - (n if only is None else len(only)))
             base, _ = build_solve_blob(self._problem(cone, (), spare=sum(k)))
+            before = [0]                     # sum(k[:i]), not O(C) per constraint
+            for x in k:
+                before.append(before[-1] + x)
             parts = self._blobs[cone.id] = (base, [
                 build_solve_blob(self._problem(
-                    cone, (i,), spare=sum(k[:i]),
+                    cone, (i,), spare=before[i],
                     only=None if own is None or k[i] else own[i]))[0]
                 for i in range(len(cone.constraints))], {
                 i for i in range(len(cone.constraints)) if k[i]})
@@ -916,7 +938,9 @@ class ActivationTable:
         # the cone's, as a selector is declared (see ``blob``); their slots
         # are no field's. *only*: the cone variables to declare (a cone with
         # no list), each under its own id; None declares every one.
-        arrays = [v for v in cone.vars if v.array]
+        arrays = self._arrays.get(cone.id)
+        if arrays is None:                   # once per cone: asked per constraint
+            arrays = self._arrays[cone.id] = [v for v in cone.vars if v.array]
         vs = None if arrays else self._plain.get(cone.id)
         if vs is None:
             vs = [SC.ScSolveVar(name=v.name, var_id=i, slot=v.slot,
@@ -2437,7 +2461,9 @@ class Activation:
         self._write_back(cone, node, vals)
         w.taken.add(node)
         self.cache.reused += 1
-        self.last_enabled = tuple(sorted(w.enabled))
+        if w.order is None:
+            w.order = tuple(sorted(w.enabled))
+        self.last_enabled = w.order
         return True
 
     def _check_fast(self, node, site, cone, frame, w) -> None:
