@@ -70,6 +70,7 @@ from zuspec.ir.core.expr_phase2 import ExprIfExp as _IfExpP2
 from . import faults
 from .ops_proc import VMError
 from .solve_cache import SolveBudgetError
+from .state_chain import FALLBACK as FALLBACK_CHAIN
 
 _MASK64 = (1 << 64) - 1
 
@@ -369,6 +370,18 @@ class ActivationTable:
                 chain.append(scope)
                 scope = tree.scopes[scope].parent
             self.site_chain.append(chain)
+        #: site -> the site whose branch it is in, in a parallel its scope
+        #: is: an inferred producer's is its consumer's (it runs before
+        #: the consumer, in the consumer's branch), any other site its own
+        self.site_home: List[int] = list(range(len(self.sites)))
+        for sid, (_, target, scope) in enumerate(self.sites):
+            x = target
+            while tree.nodes[x].inferred_for is not None:
+                x = tree.nodes[x].inferred_for[0]
+            if x != target:
+                home = next((s for s in self.node_sites[x] if self.sites[s][2] == scope), None)
+                if home is not None:
+                    self.site_home[sid] = home
         #: M9a7: the atomic blocks: nothing is inferred inside one (11.3.7)
         self.atomic = {i for i, sc in enumerate(tree.scopes)
                        if sc.kind == SC.ScopeKind.ATOMIC}
@@ -403,10 +416,11 @@ class ActivationTable:
                 continue
             branches = []
             keys = [c for c in kids.get(par.id, ()) if tree.scopes[c].node == par.node]
-            keys += [("site", st.id) for st in tree.sites if st.scope == par.id]
+            keys += [("site", st.id) for st in tree.sites
+                     if st.scope == par.id and self.site_home[st.id] == st.id]
             for key in keys:
                 if isinstance(key, tuple):
-                    sites = [key[1]]
+                    sites = [s for s in range(len(self.sites)) if self.site_home[s] == key[1]]
                 else:
                     inside, todo = set(), [key]
                     while todo:
@@ -447,8 +461,8 @@ class ActivationTable:
             for i, sc in enumerate(ca):
                 if sc in sb:
                     j = cb.index(sc)
-                    below_a = ca[i - 1] if i else ("site", a)
-                    below_b = cb[j - 1] if j else ("site", b)
+                    below_a = ca[i - 1] if i else ("site", self.site_home[a])
+                    below_b = cb[j - 1] if j else ("site", self.site_home[b])
                     if self.concurrent_scope[sc] and below_a != below_b:
                         out = sc
                     break
@@ -708,6 +722,12 @@ class Activation:
         self.infer_on: set = set()
         #: consumer -> the inferred nodes run for its pending solve, in order
         self.infer_tried: Dict[int, List[int]] = {}
+        #: state chains (state_chain.py): writers run for a planned step,
+        #: their tie to the reader off and their outputs pinned
+        self.infer_untied: set = set()
+        self.plan_out: Dict[int, list] = {}
+        from .state_chain import StateChains
+        self.chains = StateChains(self)
         #: M9b1c: inferred node -> the component instance it runs in, when
         #: the consumer's solve chooses one among several
         self.infer_comp: Dict[int, int] = {}
@@ -875,7 +895,8 @@ class Activation:
         traversed, with the instances earlier branches reserved excluded --
         one iteration's projection, which is every iteration's, since a site
         in a loop is one node. The instances no probe took are then dealt
-        out at random among the branches that use their pool (M9a7b: also
+        out among the branches that use their pool, one first to each
+        branch holding none of it, the rest at random (M9a7b: also
         to one whose only locker of it is an inferred producer, which is not
         probed: it runs only if picked, and a lock its branch cannot get
         keeps it from being picked). A branch whose probe finds nothing is
@@ -921,9 +942,15 @@ class Activation:
             if not users:
                 continue
             free = ((1 << t.pools[pid].size) - 1) & ~reserved.get(pid, 0)
+            # A user holding none of the pool gets one first: dealt to a
+            # branch with one already, the instance its optional lockers
+            # need would leave them none (an inferred producer the consumer
+            # cannot do without, say)
+            starved = [u for u in users if not fps[u].get(pid)]
+            rng.shuffle(starved)
             for i in range(t.pools[pid].size):
                 if free >> i & 1:
-                    u = rng.choice(users)
+                    u = starved.pop() if starved else rng.choice(users)
                     fps[u][pid] = fps[u].get(pid, 0) | 1 << i
         self.footprint[scope] = (self.entered_at[scope], fps, reserved)
 
@@ -940,15 +967,24 @@ class Activation:
             br = par.branches[bi]
             mine = fps[bi]
             for member in br.probes:
-                if self._optional_locker(member, scope):
-                    continue     # M9a7b/M9a8c: run only if picked; reserves nothing
+                cid = t.cone_of[member]
+                if all(self._optional_locker(x, scope) for x in br.lockers
+                       if t.cone_of.get(x) == cid):
+                    # M9a7b/M9a8c: run only if picked; reserves nothing. A
+                    # consumer whose only lockers are its inferred producers
+                    # is not probed either: inference is off in a probe, so
+                    # its solve could fail where its traversal would not
+                    continue
                 vals = self._probe(member, bi, branch_of, fps, reserved, par.shared,
                                    seed + bi, done)
                 if vals is None:
                     return bi, member
                 cone = t.cones[t.cone_of[member]]
                 for x in br.lockers:
-                    if t.cone_of.get(x) != cone.id:
+                    if t.cone_of.get(x) != cone.id or self._optional_locker(x, scope):
+                        # An optional locker's constraints are off in the
+                        # probe, so its values say nothing: it locks from
+                        # the instances dealt out
                         continue
                     inst = self._instance_of(x, vals)
                     for c in t.claims[x]:
@@ -1024,8 +1060,16 @@ class Activation:
         for pid, n in need.items():
             if n > t.pools[pid].size - bin(reserved.get(pid, 0)).count("1"):
                 return None
-        vals = self._attempt(member, cone, t.blob(cone, enabled), pins, seed & _MASK64,
-                             write=False)
+        blob = t.blob(cone, enabled)
+        vals = self._attempt(member, cone, blob, pins, seed & _MASK64, write=False)
+        if vals is None and getattr(t.tree.nodes[member], "state_infer", None):
+            # Inference is off in a probe, so a state input pinned to the
+            # current object may fail where the traversal, which plans a
+            # chain to a state that satisfies it, would not. The probe only
+            # chooses locks: try again with the state input free.
+            free = [p for p in pins if not (p[1].node == member and p[1].live_from is not None)]
+            if len(free) < len(pins):
+                vals = self._attempt(member, cone, blob, free, seed & _MASK64, write=False)
         return vals
 
     def _instance_of(self, node: int, vals: Dict[int, int]) -> int:
@@ -1058,7 +1102,7 @@ class Activation:
             fp = self.footprint.get(sc)
             if fp is None or fp[0] != self.entered_at[sc] or pid not in t.par[sc].shared:
                 continue
-            below = chain[i - 1] if i else ("site", site)
+            below = chain[i - 1] if i else ("site", t.site_home[site])
             bi = next((j for j, br in enumerate(t.par[sc].branches) if br.key == below), None)
             if bi is not None:
                 full = (1 << t.pools[pid].size) - 1
@@ -1555,6 +1599,8 @@ class Activation:
                 or self._pending_site(node) is not None)
 
     def _in_force(self, c: SC.ScScopeConstraint, cur: int, cur_site) -> bool:
+        if c.owner in self.infer_untied and c.kind == SC.ScopeConstraintKind.INFER:
+            return False                       # a planned step (state_chain.py)
         inf = self.t.inferred
         if inf and any(inf.get(n, -1) not in self.infer_on
                        for n in (c.owner, *c.nodes) if n in inf):
@@ -1606,6 +1652,11 @@ class Activation:
             pin = self._pin(v, node, frame)
             if pin is not None:
                 pins.append((i, v, pin))
+        planned = self.chains.pins_for(node) if self.plan_out else None
+        if planned:
+            fixed = {i for i, _ in planned}
+            pins = [x for x in pins if x[0] not in fixed]
+            pins += [(i, cone.vars[i], val) for i, val in planned]
         picks = t.nodes_picks[node]
         # Address claims still live elsewhere (F7.3d): kept apart by an added
         # blob, which also rules out reusing the last solution
@@ -1632,7 +1683,12 @@ class Activation:
         elif not picks:
             if not self._attempt(node, cone, blob, pins, seed, enabled=enabled):
                 si = [x for _, by in getattr(t.tree.nodes[node], "state_infer", ()) for x in by]
-                p = self._infer_next(node, site, si, seed, frame, cone, pins) if si else None
+                p = None
+                if si and planned is None:
+                    p = self.chains.next_writer(node, site, si, seed, frame, cone, pins,
+                                                enabled)
+                    if p is FALLBACK_CHAIN:
+                        p = self._infer_next(node, site, si, seed, frame, cone, pins)
                 if p is not None:
                     return p                 # a state writer first (M9a5)
                 self._unsat(node, cone, enabled, pins)
@@ -1682,6 +1738,7 @@ class Activation:
                         else "no action can be inferred to produce one"))
         for q in self.infer_tried.pop(node, ()):
             self.infer_on.discard(q)
+        self.chains.done(node)
         self.commit(node, site)
         if node == 0:
             # The root's solve chose each state pool's initial object.
@@ -2353,7 +2410,7 @@ class Activation:
                     continue
                 if scope in chain[:i]:
                     self.chosen[scope] = fp[0]
-                below = chain[i - 1] if i else ("site", st)
+                below = chain[i - 1] if i else ("site", t.site_home[st])
                 bi = next((j for j, br in enumerate(t.par[sc].branches) if br.key == below), None)
                 if bi is None:
                     continue
@@ -2387,9 +2444,9 @@ class Activation:
                 for k, sc in enumerate(chain):
                     if sc not in t.par or sc not in mine:
                         continue
-                    ky = chain[k - 1] if k else ("site", sty)
+                    ky = chain[k - 1] if k else ("site", t.site_home[sty])
                     i = mine.index(sc)
-                    kx = mine[i - 1] if i else ("site", site)
+                    kx = mine[i - 1] if i else ("site", t.site_home[site])
                     if ky != kx and all(self._chosen(s2, sc) for s2 in chain[:k]
                                         if t.tree.scopes[s2].kind == SC.ScopeKind.SELECT_BRANCH):
                         return True
