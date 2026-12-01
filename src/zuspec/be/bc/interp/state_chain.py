@@ -120,6 +120,9 @@ class StateChains:
         self.plans_made = 0
         self.replans = 0
         self.edge_solves = 0
+        #: reader -> why no plan was made: (space, reached states, cone), or
+        #: a sentence when the planner did not apply
+        self.fail: Dict[int, object] = {}
 
     # -- entry ---------------------------------------------------------------
 
@@ -131,8 +134,11 @@ class StateChains:
             return FALLBACK
         if act._in_atomic(node, site):
             return None
+        self.fail.pop(node, None)
         space = self._space(node, si, frame, cone)
         if space is None:
+            self.fail[node] = ("the writer planner cannot represent these writers' "
+                               "state (several instances' pools)")
             return FALLBACK
         cur = self._cur(space, cone)
         plan = self.plans.get(node)
@@ -141,7 +147,14 @@ class StateChains:
             return self._start(node, plan, cur)
         args = (site, si, seed, frame, cone, pins, enabled)
         steps = self._plan(node, space, cur, args)
-        if steps is FALLBACK or steps is None:
+        if steps is None:
+            self.fail[node] = (space, self._reached, cone)
+            return steps
+        if steps is FALLBACK:
+            self.fail[node] = (
+                "the writer planner stopped past its limits (%d states, %d edges; "
+                "MAX_STATES %d, MAX_EDGES %d)" % (len(space.states), space.n_edges,
+                                                 MAX_STATES, MAX_EDGES))
             return steps
         self.plans_made += 1
         plan = self.plans[node] = _Plan(space, steps, args)
@@ -200,6 +213,63 @@ class StateChains:
             for w in plan.space.writers:
                 self.act.infer_untied.discard(w.node)
                 self.act.plan_out.pop(w.node, None)
+
+    def why(self, node) -> str:
+        """Why no chain of writers reaches what *node* accepts, for its
+        unsat message: the values each state field reaches, and per writer
+        the reachable states it has no step from and the constraints of
+        its own that block it there. "" when the planner was not asked."""
+        f = self.fail.pop(node, None)
+        if f is None:
+            return ""
+        if isinstance(f, str):
+            return f
+        space, reached, cone = f
+        names, proto = [], []
+        for k, pl in enumerate(space.pools):
+            for w in space.writers:
+                idx = w.reads.get(k) or w.writes.get(k)
+                if idx:
+                    names += [cone.vars[i].name.rsplit(".", 1)[-1] for i in idx]
+                    break
+        states = sorted(reached, key=lambda s: (reached[s], s))
+        # a state's built-in ``initial`` says nothing the user wrote
+        shown = [j for j, n in enumerate(names) if n != "initial"]
+        parts = ["%s reaches %s" % (names[j], _values(sorted({space.states[s][j]
+                                                              for s in states})))
+                 for j in shown]
+        for lab, w in enumerate(space.writers, 1):
+            blocked = [s for s in states
+                       if s in space.succ and all(l != lab for l, _ in space.succ[s])]
+            if not blocked:
+                continue
+            s = blocked[-1]
+            at = ", ".join("%s=%s" % (names[j], space.states[s][j]) for j in shown)
+            parts.append("%s: no step from %s%s" % (
+                self.act.t.nodes[w.node].type_qname, at, self._blocker(w, space, s, cone)))
+        return "the inferred writers reach: " + "; ".join(parts)
+
+    def _blocker(self, w, space, s, cone) -> str:
+        """``": <constraints> (<file:line>)"`` of writer *w*'s own that rule
+        out a step from product state *s*; "" when no core is found."""
+        from .activation import _domain_value
+        from .unsat_core import explain
+        self._local(w, cone)
+        if w.prob is None:
+            return ""
+        pins = {w.ix[i]: val for k, ins in w.reads.items()
+                for i, val in zip(ins, space.part(space.states[s], k))}
+        pins.update((w.ix[i], _domain_value(val, cone.vars[i])) for i, val in w.fixed
+                    if i in w.ix)
+        core, _ = explain(w.prob, pins)
+        at = {id(cone.constraints[i].constraint): i for i in w.enabled}
+        out = []
+        for c in core:
+            i = at.get(id(c))
+            where = "%s:%d" % (c.loc.file or "", c.loc.line or 0)
+            out.append("%s (%s)" % (self.act._con_own(cone, i), where) if i is not None
+                       else where)
+        return (": " + " and ".join(out)) if out else ""
 
     # -- the run ---------------------------------------------------------------
 
@@ -371,8 +441,10 @@ class StateChains:
                 prob = SC.ScSolveProblem(vars=vs, input_arrays=[], constraints=[
                     cone.constraints[i].constraint for i in w.enabled])
                 w.blob, w.ix = build_solve_blob(prob)[0], {i: j for j, i in enumerate(idx)}
+                w.prob = prob
             except Exception:
                 w.blob, w.ix = t.blob(cone, w.enabled), {i: i for i in range(len(cone.vars))}
+                w.prob = None
         return w.blob, w.ix
 
     def _successors(self, space, s, cone, seed) -> List[Tuple[int, int]]:
@@ -466,6 +538,7 @@ class StateChains:
         blob = t.blob(cone, enabled)
         start = space.add(cur)
         bfs = [{start: 0}, [start]]
+        self._reached = bfs[0]
 
         def at(H):
             """A plan of at most H steps, or None."""
@@ -530,6 +603,17 @@ class StateChains:
             else:
                 H, steps = len(shorter), shorter
         return steps
+
+
+def _values(vs) -> str:
+    """Integers as runs: ``0..5``, ``0, 2..3``."""
+    runs = []
+    for v in vs:
+        if runs and v == runs[-1][1] + 1:
+            runs[-1][1] = v
+        else:
+            runs.append([v, v])
+    return ", ".join(str(a) if a == b else "%d..%d" % (a, b) for a, b in runs)
 
 
 def _inst_of(n):

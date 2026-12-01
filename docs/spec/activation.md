@@ -60,7 +60,21 @@ member of a cone of the activation, the node is solved in that cone instead:
 
 If no values satisfy the constraints in force, the run fails with an error
 naming the traversal, the constraints in force and the pinned values. There is
-no fallback.
+no fallback. When the problem's constraints are at hand (not an image's), the
+error also gives a minimal conflict (`unsat_core.explain`): each constraint
+with its traversal, text and line, then the pinned values the conflict needs
+("given `#0.a.lvl=0`"). With no such values, the conflict is in the model
+whatever was chosen before. An inference failure adds its cause
+(pssc `docs/design/inference-debug.md`):
+
+- a buffer input no inferred producer can feed: for each producer tried, the
+  chain of inferred actions it would end (`cons <- xf2 <- xf1 <- src`) and
+  the constraints across them that conflict;
+- a state input no chain of writers reaches (`StateChains.why`): the values
+  each state field reaches, and for each writer a reachable state it has no
+  step from, with the constraints of its own that block it there. If the
+  planner did not apply, or stopped past `MAX_STATES`/`MAX_EDGES`, the error
+  says so.
 
 **The cone's last solution.** A solve finds values for every variable of the
 cone, and the cone keeps them as its witness, with the constraints that were

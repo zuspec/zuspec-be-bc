@@ -73,6 +73,8 @@ from .solve_cache import SolveBudgetError
 from .state_chain import FALLBACK as FALLBACK_CHAIN
 
 _MASK64 = (1 << 64) - 1
+#: Piece signatures one run keeps memoized before starting over
+_MAX_SIGS = 4096
 
 
 class ScopeUnsatError(VMError):
@@ -322,6 +324,17 @@ class ActivationTable:
         #: (cone id, constraints in force) -> one blob, when a soft or dist
         #: constraint is in force (see :meth:`blob`)
         self._whole: Dict[tuple, bytes] = {}
+        #: (cone id, constraints in force) -> what :meth:`blob` returns: a
+        #: run meets few such signatures and solves each many times
+        #: (pssc ``docs/design/long-scenario-bench.md`` §3)
+        self._sigs: Dict[tuple, Tuple[bytes, ...]] = {}
+        #: cone id -> :meth:`gates`, :meth:`attrs`; (cone id, node) ->
+        #: :meth:`mine`, :meth:`writes`
+        self._gates: Dict[int, List[tuple]] = {}
+        self._attrs: Dict[int, List[tuple]] = {}
+        self._mine: Dict[tuple, List[tuple]] = {}
+        self._writes: Dict[tuple, List[tuple]] = {}
+        self._pinnable: Dict[tuple, List[tuple]] = {}
         #: cone id -> constraint text, from the image (see :meth:`con_text`)
         self._texts: Dict[int, List[str]] = {}
 
@@ -523,6 +536,15 @@ class ActivationTable:
         only the hard constraints of an added blob, so a set in force with
         one of them is one blob of the whole problem (F3.2b; not from an
         image, which keeps no constraints)."""
+        key = (cone.id, enabled)
+        got = self._sigs.get(key)
+        if got is None:
+            if len(self._sigs) >= _MAX_SIGS:
+                self._sigs.clear()          # a run with unbounded signatures
+            got = self._sigs[key] = self._blob(cone, enabled)
+        return got
+
+    def _blob(self, cone: _Cone, enabled: Tuple[int, ...]) -> Tuple[bytes, ...]:
         parts = self._blobs.get(cone.id)
         if parts is None:
             from ..lower.constraints import build_solve_blob, solve_blob_vars
@@ -553,6 +575,68 @@ class ActivationTable:
             return (whole,)
         base, cons, _ = parts
         return (base,) + tuple(cons[i] for i in enabled)
+
+    def gates(self, cone: _Cone) -> List[tuple]:
+        """Per constraint of *cone*, what its being in force depends on
+        that the run does not change: ``(index, constraint, is an INFER
+        constraint, the inferred subtrees it reads, is a TYPE or COMP
+        constraint over its owner alone)``. ``_in_force`` asked this of
+        every constraint on every solve."""
+        g = self._gates.get(cone.id)
+        if g is None:
+            inf = self.inferred
+            K = SC.ScopeConstraintKind
+            g = self._gates[cone.id] = [
+                (i, c, c.kind == K.INFER,
+                 frozenset(inf[n] for n in (c.owner, *c.nodes) if n in inf),
+                 c.kind in (K.TYPE, K.COMP) and set(c.nodes) <= {c.owner})
+                for i, c in enumerate(cone.constraints)]
+        return g
+
+    def mine(self, cone: _Cone, node: int) -> List[tuple]:
+        """The variables of *cone* that are *node*'s, ``(index, var)``."""
+        key = (cone.id, node)
+        m = self._mine.get(key)
+        if m is None:
+            m = self._mine[key] = [(i, v) for i, v in enumerate(cone.vars)
+                                   if v.node == node]
+        return m
+
+    def pinnable(self, cone: _Cone, node: int) -> List[tuple]:
+        """``(index, var)`` of each variable of *cone* that
+        ``Activation._pin`` may pin when *node* is solved: all but *node*'s
+        own rand variables that nothing else fixes, which it never pins."""
+        key = (cone.id, node)
+        p = self._pinnable.get(key)
+        if p is None:
+            p = self._pinnable[key] = [
+                (i, v) for i, v in enumerate(cone.vars)
+                if not (v.node == node and v.rand and v.live_from is None
+                        and v.busy_pool is None and v.attr_pool is None
+                        and v.comp_read is None and v.loop_local is None)]
+        return p
+
+    def writes(self, cone: _Cone, node: int) -> List[tuple]:
+        """What a solve of *node* writes back: ``(index, slot, name)`` of
+        each of its scalar variables chosen (rand) or read (a state input),
+        name None for a state input. Not a resource's busy word or
+        attribute, which ``_keep_attrs`` and the claim write."""
+        key = (cone.id, node)
+        w = self._writes.get(key)
+        if w is None:
+            w = self._writes[key] = [
+                (i, v.slot, v.name if v.rand else None) for i, v in self.mine(cone, node)
+                if not v.array and (v.rand or v.live_from is not None)
+                and v.busy_pool is None and v.attr_pool is None]
+        return w
+
+    def attrs(self, cone: _Cone) -> List[tuple]:
+        """``(index, slot)`` of each resource attribute of *cone*."""
+        a = self._attrs.get(cone.id)
+        if a is None:
+            a = self._attrs[cone.id] = [(i, v.slot) for i, v in enumerate(cone.vars)
+                                        if v.attr_pool is not None]
+        return a
 
     def bound_blob(self, cone: _Cone, bounds: Dict[str, tuple]) -> Optional[bytes]:
         """A blob that keeps each rand variable of *cone* named in *bounds*
@@ -620,6 +704,7 @@ class ActivationTable:
         """Set a cone's blobs and constraint text read from the image."""
         # (no selector sets: an image keeps no constraints to rebuild one blob)
         self._blobs[cone_id] = (base, list(cons), set())
+        self._sigs.clear()
         self._texts[cone_id] = list(texts)
 
     def con_text(self, cone: _Cone, i: int) -> str:
@@ -1028,8 +1113,7 @@ class Activation:
         for sc, _ in saved:
             self.entered[sc] = True
         try:
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, member, site))
+            enabled = self._enabled(cone, member, site)
         finally:
             for sc, was in saved:
                 self.entered[sc] = was
@@ -1268,12 +1352,15 @@ class Activation:
             u[1] += 1
         if u[0] or not u[1]:
             return
-        objs = self.outputs.get(pid, {}).get(obj[1], [])
+        by = self.outputs.get(pid, {})
+        objs = by.get(obj[1], [])
         if obj[2] < len(objs) and objs[obj[2]] is obj:
             last = objs.pop()
             if last is not obj:
                 objs[obj[2]] = last
                 last[2] = obj[2]
+            if not objs:
+                del by[obj[1]]
         del self.obj_users[id(obj)]
         for sp, h in self.obj_allocs.pop(id(obj), ()):
             self._addr_drop(sp, h, node)
@@ -1598,21 +1685,48 @@ class Activation:
         return (node == 0 or self.committed[node] or self.started[node]
                 or self._pending_site(node) is not None)
 
-    def _in_force(self, c: SC.ScScopeConstraint, cur: int, cur_site) -> bool:
-        if c.owner in self.infer_untied and c.kind == SC.ScopeConstraintKind.INFER:
-            return False                       # a planned step (state_chain.py)
-        inf = self.t.inferred
-        if inf and any(inf.get(n, -1) not in self.infer_on
-                       for n in (c.owner, *c.nodes) if n in inf):
-            return False                       # an inferred node not run (M9a3)
-        if not all(self.node_live(n) for n in c.nodes):
-            return False                       # vacuously satisfied (13.4.8)
+    def _enabled(self, cone: _Cone, cur: int, cur_site) -> Tuple[int, ...]:
+        """The constraints of *cone* in force when *cur* is solved at
+        *cur_site*: ``_in_force`` of each, asking each node's liveness once."""
+        live: Dict[int, bool] = {}
+        on, untied = self.infer_on, self.infer_untied
+        lookahead = self.t.tree.lookahead and not faults.on("no-lookahead")
+        out = []
+        for i, c, is_infer, infs, own in self.t.gates(cone):
+            if is_infer and c.owner in untied:
+                continue                       # a planned step (state_chain.py)
+            if infs and not infs <= on:
+                continue                       # an inferred node not run (M9a3)
+            if own and lookahead:
+                # a constraint of one node's type: in force while it is live
+                x = live.get(c.owner)
+                if x is None:
+                    x = live[c.owner] = self.node_live(c.owner)
+                if x:
+                    out.append(i)
+            elif self._in_force(c, cur, cur_site, live):
+                out.append(i)
+        return tuple(out)
+
+    def _in_force(self, c: SC.ScScopeConstraint, cur: int, cur_site,
+                  live: Dict[int, bool]) -> bool:
+        """The rest of ``_enabled``'s test of *c*, past inference. *live*:
+        node liveness already asked during this solve."""
+        for n in c.nodes:
+            x = live.get(n)
+            if x is None:
+                x = live[n] = self.node_live(n)
+            if not x:
+                return False                   # vacuously satisfied (13.4.8)
         if (not self.t.tree.lookahead or faults.on("no-lookahead")) and not all(
                 n == cur or self.committed[n] for n in c.nodes):
             return False                       # calibration: no lookahead
         K = SC.ScopeConstraintKind
         if c.kind in (K.TYPE, K.COMP):
-            return self.node_live(c.owner)
+            x = live.get(c.owner)
+            if x is None:
+                x = live[c.owner] = self.node_live(c.owner)
+            return x
         if c.kind == K.ACTIVITY:
             return self.scope_live(c.scope)
         if c.kind == K.INFER:
@@ -1643,12 +1757,11 @@ class Activation:
             raise ScopeUnsatError(str(UnsupportedConstructError(
                 probs[0].message, loc=probs[0].loc)))
         cone = t.cones[t.cone_of[node]]
-        enabled = tuple(i for i, c in enumerate(cone.constraints)
-                        if self._in_force(c, node, site))
+        enabled = self._enabled(cone, node, site)
         self.by_site[node] = site
         self.last_enabled = enabled
         pins = []
-        for i, v in enumerate(cone.vars):
+        for i, v in t.pinnable(cone, node):
             pin = self._pin(v, node, frame)
             if pin is not None:
                 pins.append((i, v, pin))
@@ -1671,8 +1784,7 @@ class Activation:
                     "block, and none is inferred inside one (11.3.7)" % (
                         t.nodes[node].path or "<root>", t.nodes[node].type_qname))
             self.partners[node] = self._stream_pick(node, site, seed, frame, cone, pins)
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, node, site))
+            enabled = self._enabled(cone, node, site)
             self.last_enabled = enabled
             blob = t.blob(cone, enabled)
             if apart:
@@ -1726,7 +1838,7 @@ class Activation:
                 pools = ", ".join(sorted({"%s@%d" % (t.pools[p].name, t.pools[p].inst)
                                           for _, p in pk.pools}))
                 inferred = self.infer_tried.get(node, [])
-                raise ScopeUnsatError(
+                msg = (
                     "no object output to %s so far satisfies buffer input %r of "
                     "traversal %r (%s) (%d tried), and %s" % (
                         pools, pk.ref, n.path or "<root>", n.type_qname, tried,
@@ -1736,6 +1848,10 @@ class Activation:
                         else "no action is inferred inside an atomic block (11.3.7)"
                         if self._in_atomic(node, site)
                         else "no action can be inferred to produce one"))
+                why, core = self._why_producers(node, site, inferred, cone, pins)
+                e = ScopeUnsatError(msg + why)
+                e.core = core
+                raise e
         for q in self.infer_tried.pop(node, ()):
             self.infer_on.discard(q)
         self.chains.done(node)
@@ -1825,10 +1941,19 @@ class Activation:
     def _keep_attrs(self, cone, vals) -> None:
         """Write and hold the values a solve chose for the resource
         attributes of *cone* that no value holds yet (F8.6e)."""
-        for i, v in enumerate(cone.vars):
-            if v.attr_pool is not None and v.slot not in self.attr_held:
-                self.obj.set_field(v.slot, vals[i] & _MASK64)
-                self.attr_held.add(v.slot)
+        for i, slot in self.t.attrs(cone):
+            if slot not in self.attr_held:
+                self.obj.set_field(slot, vals[i] & _MASK64)
+                self.attr_held.add(slot)
+
+    def _write_back(self, cone, node, vals) -> None:
+        """Write *node*'s values from the solution *vals* of *cone*."""
+        set_field, solved = self.obj.set_field, self.solved
+        for i, slot, name in self.t.writes(cone, node):
+            x = vals[i] & _MASK64
+            set_field(slot, x)
+            if name is not None:
+                solved[name] = x
 
     def _reuse(self, node, cone, enabled, pins) -> bool:
         """Take *node*'s values from its cone's last solution, if that is a
@@ -1842,17 +1967,11 @@ class Activation:
             if (vals[i] - _domain_value(val, v)) & _MASK64:
                 return False
             pinned.add(i)
-        mine = [(i, v) for i, v in enumerate(cone.vars) if v.node == node]
-        if any(i not in w.free for i, _ in mine if i not in pinned):
+        if any(i not in w.free for i, _ in self.t.mine(cone, node) if i not in pinned):
             return False
         # What a solve would write: a state input's pinned value too.
         self._keep_attrs(cone, vals)
-        for i, v in mine:
-            if (v.rand or v.live_from is not None) and v.busy_pool is None \
-                    and v.attr_pool is None:
-                self.obj.set_field(v.slot, vals[i] & _MASK64)
-                if v.rand:
-                    self.solved[v.name] = vals[i] & _MASK64
+        self._write_back(cone, node, vals)
         w.taken.add(node)
         self.cache.reused += 1
         return True
@@ -1891,17 +2010,11 @@ class Activation:
                             for i, v in enumerate(cone.vars)}
                 vals = self.t.values(ctx, cone)
                 self._keep_attrs(cone, vals)
-                for i, v in enumerate(cone.vars):
-                    if v.node == node and (v.rand or v.live_from is not None) \
-                            and v.busy_pool is None and v.attr_pool is None:
-                        self.obj.set_field(v.slot, vals[i] & _MASK64)
-                        if v.rand:
-                            self.solved[v.name] = vals[i] & _MASK64
+                self._write_back(cone, node, vals)
                 if enabled is not None:
-                    pinned = {i for i, _, _ in pins}
                     self.witness[cone.id] = _Witness(
                         frozenset(enabled), vals,
-                        frozenset(i for i in range(len(vals)) if i not in pinned),
+                        frozenset(range(len(vals))).difference(i for i, _, _ in pins),
                         {node})
         except CompileUnsatError:
             return False if write else None
@@ -1953,12 +2066,7 @@ class Activation:
                     self.heap.obj(lh).data[:] = [x & _MASK64 for x in elems[aid]]
             aid += 1
         self._keep_attrs(cone, vals)
-        for i, v in enumerate(cone.vars):
-            if v.node == node and not v.array and (v.rand or v.live_from is not None) \
-                    and v.busy_pool is None and v.attr_pool is None:
-                self.obj.set_field(v.slot, vals[i] & _MASK64)
-                if v.rand:
-                    self.solved[v.name] = vals[i] & _MASK64
+        self._write_back(cone, node, vals)
         # No witness: a list's elements may change while its handle, the
         # pin a reuse compares, does not.
         return True
@@ -2045,8 +2153,7 @@ class Activation:
                        for o in sites[:k]):
                     continue
             cone = t.cones[t.cone_of[c]]
-            enabled = tuple(i for i, x in enumerate(cone.constraints)
-                            if self._in_force(x, c, st))
+            enabled = self._enabled(cone, c, st)
             pins = []
             for i, v in enumerate(cone.vars):
                 pin = self._pin(v, c, None, probe=True)
@@ -2086,8 +2193,7 @@ class Activation:
         pk = next((x for x in t.nodes_picks[c]), None)
         if pk is None:
             return True
-        enabled = tuple(i for i, x in enumerate(cone.constraints)
-                        if self._in_force(x, c, st))
+        enabled = self._enabled(cone, c, st)
         blob = t.blob(cone, enabled)
         vals = self._attempt(c, cone, blob, self._infer_pins(c, p, cone, pins), seed,
                              write=False, enabled=enabled)
@@ -2304,8 +2410,7 @@ class Activation:
                         or node not in t.cone_of):
                     continue            # (no cone: its own problem, unconditional)
                 cone = t.cones[t.cone_of[node]]
-                enabled = tuple(i for i, c in enumerate(cone.constraints)
-                                if self._in_force(c, node, st))
+                enabled = self._enabled(cone, node, st)
                 if not enabled:
                     continue
                 pins = []
@@ -2484,8 +2589,7 @@ class Activation:
         for p in left:
             tried.append(p)
             self.infer_on.add(p)
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, node, site))
+            enabled = self._enabled(cone, node, site)
             if self._attempt(node, cone, self.t.blob(cone, enabled),
                              self._infer_pins(node, p, cone, pins), seed,
                              write=False) is not None \
@@ -2515,8 +2619,7 @@ class Activation:
             random.Random(seed).shuffle(left)
             for q in left:
                 self.infer_on.add(q)
-                enabled = tuple(i for i, c in enumerate(cone.constraints)
-                                if self._in_force(c, node, site))
+                enabled = self._enabled(cone, node, site)
                 if self._attempt(node, cone, t.blob(cone, enabled), pins, seed,
                                  write=False) is not None:
                     picked.append(q)
@@ -2547,8 +2650,7 @@ class Activation:
         for q in si:
             self.infer_on.add(q)
             run = chain + [q]
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, node, site))
+            enabled = self._enabled(cone, node, site)
             ok = self._attempt(node, cone, t.blob(cone, enabled),
                                self._infer_pins(node, run, cone, pins), seed,
                                write=False) is not None \
@@ -2587,6 +2689,10 @@ class Activation:
         if last is not obj:
             objs[obj[2]] = last
             last[2] = obj[2]
+        if not objs:
+            # an empty count kept would be sorted by every later pick
+            # (_candidates): one object read N times made a run O(N^2)
+            del by[obj[1]]
         obj[1] += 1
         nxt = by.setdefault(obj[1], [])
         obj[2] = len(nxt)
@@ -2599,11 +2705,6 @@ class Activation:
         fixed = ", ".join(
             "%s=%s" % (v.name, self._list_text(val) if v.array else _domain_value(val, v))
             for _, v, val in pins) or "(none)"
-        # F3.8b: the constraints in force that conflict, by source line
-        from .unsat_core import describe, unsat_core
-        core = [] if cone.id in t.array_cones else unsat_core(
-            t._problem(cone, tuple(enabled)),
-            {i: _domain_value(val, v) for i, v, val in pins})
         msg = ("no values for traversal %r (%s) satisfy the constraints in force: "
                "%s; with %s" % (n.path or "<root>", n.type_qname, cons, fixed))
         # the host's fixed values: an export's arguments, a field override
@@ -2614,11 +2715,84 @@ class Activation:
                 host.append("%s=%s" % (v.name, b[0]))
         if host:
             msg += "; fixed by the caller: " + ", ".join(host)
-        if core:
-            msg += "; " + describe(core)
+        # F3.8b: the constraints in force that conflict, by source line
+        text, core = self._conflict(cone, enabled, pins)
+        if text:
+            msg += "; " + text
+        why = self.chains.why(node)
+        if why:
+            msg += "; " + why
         e = ScopeUnsatError(msg)
-        e.core = [c.loc for c in core]
+        e.core = core
         raise e
+
+    def _conflict(self, cone, enabled, pins) -> Tuple[str, list]:
+        """The constraints of *cone* in force (*enabled*) that conflict
+        under *pins* (``[(i, var, value)]``), each with its traversal and
+        line, and the pinned values the conflict needs; with their
+        locations. ("", []) when no core can be found."""
+        from .unsat_core import explain
+        t = self.t
+        if cone.id in t.array_cones or not enabled:
+            return "", []
+        enabled = tuple(enabled)
+        core, need = explain(t._problem(cone, enabled),
+                             {i: _domain_value(val, v) for i, v, val in pins})
+        if not core:
+            return "", []
+        at = {id(cone.constraints[i].constraint): i for i in enabled}
+        parts = []
+        for c in core:
+            i = at.get(id(c))
+            where = "%s:%d" % (c.loc.file or "", c.loc.line or 0)
+            if i is None:
+                parts.append(where)
+                continue
+            parts.append("%s: %s (%s)" % (self._owner(cone, i), self._con_own(cone, i), where))
+        text = "conflicting constraints: " + ", ".join(parts)
+        given = [(cone.vars[i].name, val) for i, val in sorted(need.items())]
+        if given:
+            text += "; given " + ", ".join("%s=%s" % g for g in given)
+        return text, [c.loc for c in core]
+
+    #: Inferred producers explained in a buffer input's unsat message (each
+    #: costs a solve per constraint in force).
+    WHY_PRODUCERS = 4
+
+    def _why_producers(self, node, site, inferred, cone, pins) -> Tuple[str, list]:
+        """Why each producer *inferred* for *node* (tried, none accepted)
+        cannot make an object it accepts: the chain of inferred nodes it
+        would end, and the constraints across them that conflict."""
+        t = self.t
+        chain = [node]
+        while getattr(t.tree.nodes[chain[0]], "inferred_for", None) is not None \
+                and t.tree.nodes[chain[0]].parent is not None:
+            chain.insert(0, t.tree.nodes[chain[0]].parent)
+        out, locs = [], []
+        for q in inferred[:self.WHY_PRODUCERS]:
+            on = q not in self.infer_on
+            self.infer_on.add(q)
+            try:
+                enabled = self._enabled(cone, node, site)
+                text, core = self._conflict(cone, enabled,
+                                            self._infer_pins(node, q, cone, pins))
+            finally:
+                if on:
+                    self.infer_on.discard(q)
+            path = " <- ".join(t.nodes[x].type_qname for x in chain + [q])
+            out.append("%s: %s" % (path, text or "no conflict found"))
+            locs += [x for x in core if x not in locs]
+        return ("; " + "; ".join(out)) if out else "", locs
+
+    def _owner(self, cone, i) -> str:
+        n = self.t.nodes[cone.constraints[i].owner]
+        return "%s (%s)" % (n.path or "<root>", n.type_qname)
+
+    def _con_own(self, cone, i) -> str:
+        """Constraint *i*'s text, its owner's fields named from the owner."""
+        path = self.t.nodes[cone.constraints[i].owner].path
+        text = self.t.con_text(cone, i)
+        return text.replace(path + ".", "") if path else text
 
     def _list_text(self, h) -> str:
         if self.heap is None:
@@ -2696,8 +2870,22 @@ def describe(c, names: List[str]) -> str:
         if isinstance(e, E.ExprCall) and isinstance(e.func, E.ExprAttribute):
             return "%s.%s()" % (ex(e.func.value), e.func.attr)   # l.size()
         return type(e).__name__
-    if isinstance(c, C.ConstraintExpr):
-        return ex(c.expr)
-    if isinstance(c, C.ConstraintSoft):
-        return "soft " + ex(c.expr)
-    return type(c).__name__
+    def body(cs) -> str:
+        return con(cs[0]) if len(cs) == 1 else "{ %s }" % "; ".join(con(x) for x in cs)
+
+    def con(c) -> str:
+        if isinstance(c, C.ConstraintExpr):
+            return ex(c.expr)
+        if isinstance(c, C.ConstraintSoft):
+            return "soft " + ex(c.expr)
+        if isinstance(c, C.ConstraintImplies):
+            return "%s -> %s" % (ex(c.antecedent), body(c.body))
+        if isinstance(c, C.ConstraintIfElse):
+            s = "if (%s) %s" % (ex(c.cond), body(c.then_body))
+            return s + (" else %s" % body(c.else_body) if c.else_body else "")
+        if isinstance(c, C.ConstraintUnique):
+            return "unique { %s }" % ", ".join(ex(x) for x in c.items)
+        if isinstance(c, C.ConstraintForeach):
+            return "foreach (%s[%s]) %s" % (ex(c.array), c.index_var, body(c.body))
+        return type(c).__name__
+    return con(c)
