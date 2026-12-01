@@ -497,6 +497,8 @@ def _op_solve(vm, frame, ins):
             name = problem.var_names[var_id]
             if name in solved:
                 frame.obj.set_field(frame.base + slot, solved[name])
+                if frame.act is not None:
+                    frame.act.dirty.append(frame.base + slot)
     elif frame.obj is not None:
         for field, var_id in problem.writeback.items():
             name = problem.var_names[var_id]

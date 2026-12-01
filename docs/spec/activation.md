@@ -49,6 +49,9 @@ member of a cone of the activation, the node is solved in that cone instead:
    - an activity constraint holds while its block is;
    - a `with` holds at its own traversal, as lookahead before it, and after
      it while the values it chose stand.
+   - a flow tie (kind FLOW: a reader's state input, `prev` or picked
+     buffer is its producer's output; pssc `docs/design/cut-points.md` §8
+     step 6) holds until its reader, its owner, is solved.
 2. **Pinned** — committed values, and non-rand values: the object's value for
    a node that has started, otherwise the attribute's constant initial value.
 3. **Free** — the node's own rand values, and the rand values of live nodes
@@ -57,6 +60,11 @@ member of a cone of the activation, the node is solved in that cone instead:
    the node's own rand slots are written back; the node is then committed.
    When the node chooses its component instance, the frame then runs in the
    instance chosen ([components.md](components.md)).
+
+If no values satisfy the constraints in force and a flow tie is among
+them, the ties in force are dropped until their readers are solved, and the
+solve is made again without them. The reader may then infer a producer, as
+it did before ties.
 
 If no values satisfy the constraints in force, the run fails with an error
 naming the traversal, the constraints in force and the pinned values. There is
@@ -76,20 +84,21 @@ whatever was chosen before. An inference failure adds its cause
   planner did not apply, or stopped past `MAX_STATES`/`MAX_EDGES`, the error
   says so.
 
-A state input's current object and a picked buffer object are pinned. The
-traversal that output the object chose it without lookahead to this
-node's constraints on it: an inexact cut (pssc
+A state input's current object and a picked buffer object are pinned. Where
+no flow tie held, the traversal that output the object chose it without
+lookahead to this node's constraints on it: an inexact cut (pssc
 `docs/design/cut-points.md` §3; `pssc cuts` lists each one). When the
 conflict needs such a value, the error names that traversal: the one that
 output the state's current object, or each completed one that output to
 the buffer's pools.
 
-**The slice (opt-in).** With `ActivationTable.slicing` set, step 4 solves
-only the part of the cone the node needs (pssc `docs/design/cut-points.md`
-§8 step 4, K1). It is off by default (owner ruling, 2026-12-01): a slice
-draws other values than the whole cone on the same seed, and neither a
-table read from an image nor the native engine can slice yet, so a sliced
-run would not equal theirs.
+**The slice.** With `ActivationTable.slicing` set, the default, step 4
+solves only the part of the cone the node needs (pssc
+`docs/design/cut-points.md` §8 steps 4 and 6b, K1). A slice draws other
+values than the whole cone on the same seed. A table read from an image
+and the native engine cannot slice yet and solve whole cones, so an
+in-memory run equals theirs only with `slicing` off (owner ruling,
+2026-12-01: the native engine is aligned once it is finished).
 
 - The node's own variables are in the slice.
 - So is every constraint in force that reads a variable in the slice, with
@@ -140,6 +149,33 @@ iteration before. No seed is drawn beyond the one step 4 always draws.
 `ActivationTable.reuse = False` solves every traversal; that is for
 comparison only.
 
+**Without the walk.** Finding the slice costs the part of the cone it
+crosses, so a traversal first asks whether the witness surely serves it
+(pssc `docs/design/cut-points.md` §8 step 6c). It does when all of these
+hold, and the node then takes its values as above, without the walk:
+
+- since the witness's solve, no block has been entered, no node that held
+  values or had started has been reset, and no tie has been untied; the
+  inferred nodes running, the planned chain steps and the untied ties are
+  the same sets;
+- every write to the object since then (`ST_FIELD`, a `SOLVE` write-back,
+  a state copy, a pick, an address, a uid), checked before each solve,
+  left each value it pinned or chose that is pinned now unchanged. A write
+  that changed one drops the witness, and so does a node of the cone
+  committed with values not taken from it;
+- the node's own pinned values (its state input, a loop index) and the
+  component attributes the witness read equal its values;
+- the node has not taken values from this witness, and each of its free
+  variables was free in the witness's solve.
+
+Then no constraint has come into force and no variable has become free,
+so the node's slice is a part of the witness's, pinned to its values, and
+the walk would reuse the witness too. A cone with a resource's busy word
+or attribute, or a list, always walks. `ActivationTable.fast = False`
+always walks; `check_fast` (or `ZSP_BC_CHECK_FAST=1`) walks after each
+such reuse and requires that the walk reuses the witness as well. Both
+are for testing only.
+
 **Calibration only.** When the tree's `lookahead` is false
 (`PSSToScenarioPass(lookahead=False)`), step 1 also drops every constraint
 that reads a node that is neither the traversed node nor committed. The solve
@@ -187,7 +223,7 @@ and `n_<x>`.
 | `zbc_actsite` | 16 | a traversal site: `owner` node, `target` node, `scope` |
 | `zbc_actcone` | 40 | a solve cone: `id`, its nodes, variables and constraints, and `base_off`/`base_size`, the dv-solve blob of its variables |
 | `zbc_actvar` | 48 | a cone variable: `name`, `node`, `slot`, `width`, `flags` (1 signed, 2 rand, 4 busy_lock), `comp_read`, loop-local binding (`loop_local`, `loop_node`, `loop0`), `live_from`, `busy_pool`, `pick` |
-| `zbc_actcon` | 40 | a cone constraint: `kind` (0 type, 1 activity, 2 with, 3 comp), `owner`, `scope`, `site`, its nodes, its blob (the cone's variables and this constraint) and `text`, the constraint as written for unsat messages |
+| `zbc_actcon` | 40 | a cone constraint: `kind` (0 type, 1 activity, 2 with, 3 comp, 4 infer, 5 flow), `owner`, `scope`, `site`, its nodes, its blob (the cone's variables and this constraint) and `text`, the constraint as written for unsat messages |
 | `zbc_actpool` | 48 | a pool instance: `id`, `inst`, `name`, `kind` (buffer/stream/state/resource), `size`, slots, leaves and initial values |
 | `zbc_actclaim` | 24 | a resource claim: `ref`, `lock` (1 lock, 0 share), `iid_slot`, its (inst, pool) pairs |
 | `zbc_actwrite` | 24 | a state or buffer output: `ref`, source slots, (inst, pool) pairs |
@@ -214,3 +250,6 @@ still refuses, before running any of it, with `ZBC_ERR_UNSUPPORTED_OP` and
 It refuses with `ZBC_ERR_COMP_INIT` an image whose nodes run in an instance
 other than their parent's (`ZBC_COMP_F_NODE_INST`) but that has no `ACT`
 section ([components.md](components.md)).
+
+It keeps a flow tie (kind 5) off, as it keeps INFER off, so on a tied model
+it runs the producer without lookahead.

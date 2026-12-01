@@ -639,7 +639,7 @@ RECORDS: List[Record] = [
     Record(
         "zbc_actcon",
         (
-            Field("kind", "u32", comment="0 type, 1 activity, 2 with, 3 comp"),
+            Field("kind", "u32", comment="0 type, 1 activity, 2 with, 3 comp, 4 infer, 5 flow"),
             Field("owner", "u32"),
             Field("scope", "u32", comment="0xFFFFFFFF = none"),
             Field("site", "u32", comment="0xFFFFFFFF = none"),

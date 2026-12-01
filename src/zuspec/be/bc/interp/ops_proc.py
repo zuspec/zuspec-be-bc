@@ -103,7 +103,10 @@ def _op_ld_field(frame, ins, model):
 def _op_st_field(frame, ins, model):
     if frame.obj is None:
         raise VMError("ST_FIELD with no active object")
-    frame.obj.set_field(frame.base + ins.args[1], _get(frame, ins.args[0]))
+    slot = frame.base + ins.args[1]
+    frame.obj.set_field(slot, _get(frame, ins.args[0]))
+    if frame.act is not None:
+        frame.act.dirty.append(slot)          # the activation's witness check
 
 
 def _comp_slot(frame, ins) -> int:

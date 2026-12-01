@@ -259,6 +259,7 @@ class VM:
                     # traversed again (a loop): a new action, a new uid
                     self.uid_next = getattr(self, "uid_next", 0) + 1
                     act.obj.set_field(act.t.node_uid[child.node], self.uid_next)
+                    act.dirty.append(act.t.node_uid[child.node])
                 child.stim = f"{act.stim}.{act.t.nodes[child.node].path}#{k}"
                 child.dropped = parent.dropped or child.stim in self.drop
                 self._action(child)
