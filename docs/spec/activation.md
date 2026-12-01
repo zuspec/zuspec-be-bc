@@ -76,13 +76,58 @@ whatever was chosen before. An inference failure adds its cause
   planner did not apply, or stopped past `MAX_STATES`/`MAX_EDGES`, the error
   says so.
 
-**The cone's last solution.** A solve finds values for every variable of the
-cone, and the cone keeps them as its witness, with the constraints that were
-in force and the variables that were free. Step 4 takes the node's values
-from the witness instead of solving when all of these hold:
+A state input's current object and a picked buffer object are pinned. The
+traversal that output the object chose it without lookahead to this
+node's constraints on it: an inexact cut (pssc
+`docs/design/cut-points.md` §3; `pssc cuts` lists each one). When the
+conflict needs such a value, the error names that traversal: the one that
+output the state's current object, or each completed one that output to
+the buffer's pools.
 
-- every value pinned in step 2 equals the witness's value;
-- the constraints in force are among those the witness satisfied;
+**The slice (opt-in).** With `ActivationTable.slicing` set, step 4 solves
+only the part of the cone the node needs (pssc `docs/design/cut-points.md`
+§8 step 4, K1). It is off by default (owner ruling, 2026-12-01): a slice
+draws other values than the whole cone on the same seed, and neither a
+table read from an image nor the native engine can slice yet, so a sliced
+run would not equal theirs.
+
+- The node's own variables are in the slice.
+- So is every constraint in force that reads a variable in the slice, with
+  its variables.
+- The slice extends past a variable only if it is free. A pinned value
+  (committed, non-rand, the current state) is an input to the slice, and
+  nothing beyond it can change what the node may take.
+- A node the slice reaches through a free variable brings its other
+  variables too, so the solution can serve that node's own solve later.
+  Its pinned variables lead no further.
+
+A slice with no solution means the cone has none either. The solve then
+falls back to the whole cone, which gives the error and inference above.
+Pins and in-force tests are evaluated only for what the slice reaches.
+A node's last slice is remembered (up to `MEMO_SLICE`) and taken again
+when the same constraints are in force and the same variables are
+pinned. A cone tied to a committed hub, or to the committed results of
+the traversal before, therefore costs a slice of constant size per
+traversal however large it is.
+
+The whole cone is still solved for:
+- a node with a buffer pick or an address claim;
+- a run with bounds;
+- stream inference;
+- a cone that reads a list;
+- a table read from an image, which keeps no constraint IR.
+
+
+**The cone's last solution.** A solve finds values for every variable of
+the cone, or of the slice, and the cone keeps them as its witness, with
+the constraints that were in force and the variables that were free. Step 4
+takes the node's values from the witness instead of solving when all of
+these hold:
+
+- every value pinned in step 2 equals the witness's value (of a slice:
+  every pinned value the slice reads);
+- the constraints in force (of a slice: the slice's) are among those the
+  witness satisfied;
 - every variable of the node that is free now was free in the witness's
   solve;
 - the node has not taken values from this witness already.
@@ -150,7 +195,9 @@ and `n_<x>`.
 
 The field-level definitions are the records in `format/spec.py` (and the
 generated `zbc_format.h`). A solve compiles the cone's base blob, then adds the
-blob of each constraint in force (dv-solve `add_constraint`); the IR of the
+blob of each constraint in force (dv-solve `add_constraint`). A constraint's
+blob declares only the variables it reads, under their ids in the base, unless
+it has selectors, whose blob declares every variable. The IR of the
 constraints is not in the section.
 
 ## Native engine
