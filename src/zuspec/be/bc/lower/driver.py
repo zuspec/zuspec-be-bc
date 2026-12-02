@@ -528,7 +528,8 @@ def lower_scenario(coros, entry: int = 0,
                 try:
                     nt = build_tree(layouts, t.root, t.type_qname, comps=lowerer.comps,
                                     root_comp=comp_tree.root,
-                                    claims=lambda *a: exec_claim_members(lowerer, *a))
+                                    claims=lambda *a: exec_claim_members(lowerer, *a),
+                                    problems=getattr(t, "shape_problems", None))
                 except UnsupportedConstructError as e:
                     raise LoweringError(str(e), loc=getattr(e, "loc", None)) from e
                 nt.lookahead = t.lookahead
@@ -723,7 +724,8 @@ def lower_module(module, entry_action: Optional[str] = None,
                 trees[entry] = build_tree(
                     layouts, entry, ec.action_type,
                     comps=CompLayouts(types) if comp_tree is not None else None,
-                    root_comp=comp_tree.root if comp_tree is not None else None)
+                    root_comp=comp_tree.root if comp_tree is not None else None,
+                    problems=getattr(module, "shape_problems", None))
             except UnsupportedConstructError as e:
                 raise LoweringError(str(e), loc=getattr(e, "loc", None)) from e
     if types:
@@ -741,7 +743,8 @@ def lower_module(module, entry_action: Optional[str] = None,
                 continue
             try:
                 nt = build_tree(layouts, name, c.action_type, comps=comps,
-                                root_comp=comp_tree.root if comp_tree is not None else None)
+                                root_comp=comp_tree.root if comp_tree is not None else None,
+                                problems=getattr(module, "shape_problems", None))
             except UnsupportedConstructError:
                 continue                # its traversing action's tree reports it
             if nt.cones or every_tree:

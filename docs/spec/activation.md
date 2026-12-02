@@ -75,9 +75,9 @@ with its traversal, text and line, then the pinned values the conflict needs
 whatever was chosen before. An inference failure adds its cause
 (pssc `docs/design/inference-debug.md`):
 
-- a buffer input no inferred producer can feed: for each producer tried, the
-  chain of inferred actions it would end (`cons <- xf2 <- xf1 <- src`) and
-  the constraints across them that conflict;
+- a buffer input no arrangement of shapes can feed: the shapes that may
+  take part, and whether none can serve at any depth or the limit of
+  inferred actions was passed (no conflict is named yet);
 - a state input no chain of writers reaches (`StateChains.why`): the values
   each state field reaches, and for each writer a reachable state it has no
   step from, with the constraints of its own that block it there. If the
@@ -122,7 +122,7 @@ traversal however large it is.
 The whole cone is still solved for:
 - a node with a buffer pick or an address claim;
 - a run with bounds;
-- stream inference;
+- a stream partnered through shapes;
 - a cone that reads a list;
 - a table read from an image, which keeps no constraint IR.
 
@@ -197,6 +197,16 @@ writer stores it in the `ACT` section (kind 27; P4.10a). A reader rebuilds it as
 solves from the dv-solve blobs the section carries, so a model read from an
 image runs the same table as the one that wrote it. The section is absent when
 no coroutine has an activity.
+
+An activation that infers through shapes has a shape section (`zbc_act.shape0`,
+an index into the section's u32 lists; scenario-shapes G7): the streams
+partnered through shapes, the shapes a run reads (ports and candidates, not
+their constraints), each shape node's template as a dv-solve blob built when
+the image is written (`shape_infer.shape_template`), and its consumers' cones'
+read sets. A template leaves each component attribute it reads a variable; the
+arrangement fixes it to the attribute's value in the instance arranged for.
+The reader rebuilds `tree.shapes` (`ImageShapes`) and the shape tables, so a
+run from an image arranges as one in memory does.
 
 ### The `ACT` section
 

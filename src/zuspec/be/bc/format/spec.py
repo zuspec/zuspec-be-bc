@@ -533,7 +533,7 @@ RECORDS: List[Record] = [
             Field("n_names", "u32"),
             Field("init0", "u32"),
             Field("n_init", "u32"),
-            Field("_pad", "u32"),
+            Field("shape0", "u32", comment="u32 list: the shapes an arrangement reads (G7), 0 = none; its first word counts the streams partnered through them"),
         ),
         doc=("One activation (80 bytes; ACT section)."),
     ),

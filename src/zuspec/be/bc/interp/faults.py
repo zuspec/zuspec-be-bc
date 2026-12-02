@@ -50,7 +50,10 @@ ALL = tuple(DOC)
 #: does not list them, but they can be injected. (Not a fault: inferring a
 #: buffer producer although an explicit one's object fits -- LRM 3.0 Figure 5
 #: allows it; only an inferred action feeding nothing is illegal.)
-PENDING = {}
+PENDING = {
+    "par-hoist": "an action a parallel branch cannot have inferred in it "
+                 "is not run before the parallel (activation `par_infer`, G5)",
+}
 
 KNOWN = ALL + tuple(PENDING)
 

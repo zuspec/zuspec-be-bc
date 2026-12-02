@@ -751,6 +751,12 @@ def _op_scope_enter(vm, frame, ins):
             p = act.atomic_infer(scope, frame.seed.next_raw(), frame.comp)
             if p is not None:
                 return _run_inferred(vm, frame, ins, p)
+        if scope in act.t.par:
+            # G5: what a branch cannot have inferred in it runs before the
+            # parallel; then the block is entered again
+            p = act.par_infer(scope, frame.seed.next_raw(), frame.comp)
+            if p is not None:
+                return _run_inferred(vm, frame, ins, p)
     return CONTINUE
 
 

@@ -1022,6 +1022,9 @@ class Activation:
         self.plan_out: Dict[int, list] = {}
         from .state_chain import StateChains
         self.chains = StateChains(self)
+        #: G4b: buffer inference through shapes (shape_infer.py)
+        from .shape_infer import ShapeInfer
+        self.shape_inf = ShapeInfer(self)
         #: M9b1c: inferred node -> the component instance it runs in, when
         #: the consumer's solve chooses one among several
         self.infer_comp: Dict[int, int] = {}
@@ -1093,6 +1096,11 @@ class Activation:
         self.outputs: Dict[int, Dict[int, List[list]]] = {}
         #: parallel scope -> (entered at, per branch: pool id -> footprint)
         self.footprint: Dict[int, Tuple[int, List[Dict[int, int]]]] = {}
+        #: G5: inferred node -> the parallel it runs before (``par_infer``);
+        #: no footprint of that parallel, or of a block in it, applies to it
+        self.hoisted: Dict[int, int] = {}
+        #: G5: the parallel an arrangement is being made before, if any
+        self._hoisting: Optional[int] = None
         #: M9a8c: select branch scope -> its parallel's footprint epoch when chosen
         self.chosen: Dict[int, int] = {}
         #: cone id -> its last solution (B6e)
@@ -1417,7 +1425,13 @@ class Activation:
             return 0
         mask = 0
         chain = t.site_chain[site]
+        before = self.hoisted.get(node, self._hoisting)
+        start = chain.index(before) + 1 if before in chain else 0
         for i, sc in enumerate(chain):
+            if i < start:
+                # G5: *node* runs before parallel *before*: no footprint
+                # of it or of a block inside it holds yet
+                continue
             fp = self.footprint.get(sc)
             if fp is None or fp[0] != self.entered_at[sc] or pid not in t.par[sc].shared:
                 continue
@@ -2026,12 +2040,19 @@ class Activation:
         cone = t.cones[t.cone_of[node]]
         self.by_site[node] = site
         planned = self.chains.pins_for(node) if self.plan_out else None
+        shaped = (self.shape_inf.pins_for(node, cone)
+                  if node in self.shape_inf.pins else None)
+        if shaped is not None:
+            planned = (planned or []) + shaped
+        if node in self.shape_inf.partner_of:
+            # G4c: its stream partners start with it, once it is solved
+            self.partners[node] = self.shape_inf.partner_of.pop(node)
         picks = t.nodes_picks[node]
         if self.dirty:
             self._flush()
-        if (not picks and not self.bounds and not t.addr_claims[node]
+        if (shaped is None and not picks and not self.bounds and not t.addr_claims[node]
                 and t.sliceable(cone)
-                and not getattr(t.tree.nodes[node], "stream_infer", None)
+                and node not in self.shape_inf.streams
                 and ((not planned and self._fast(node, site, cone, frame))
                      or self._solve_slice(node, site, cone, seed, frame, planned))):
             self._solved(node, site, frame)
@@ -2056,18 +2077,28 @@ class Activation:
         blob = t.blob(cone, enabled)
         if apart:
             blob = blob + (t.apart_blob(cone, apart),)
-        if getattr(t.tree.nodes[node], "stream_infer", None):
+        if node in self.shape_inf.streams:
+            # G4c: a stream nothing in the activity partners, partnered
+            # through shapes: the partner's producers run first, then this
+            # node solves with its stream's leaves pinned and starts it
+            field = self.shape_inf.streams[node][0]
             if self._in_atomic(node, site):
                 raise ScopeUnsatError(
                     "stream of traversal %r (%s) has no partner in its atomic "
                     "block, and none is inferred inside one (11.3.7)" % (
                         t.nodes[node].path or "<root>", t.nodes[node].type_qname))
-            self.partners[node] = self._stream_pick(node, site, seed, frame, cone, pins)
-            enabled = self._enabled(cone, node, site)
-            self.last_enabled = enabled
-            blob = t.blob(cone, enabled)
-            if apart:
-                blob = blob + (t.apart_blob(cone, apart),)
+            got = self.shape_inf.stream_step(node, site, seed, frame, cone, pins)
+            if isinstance(got, int):
+                return got
+            if got is None:
+                raise ScopeUnsatError(
+                    "stream %r of traversal %r (%s) has no partner in the activity, "
+                    "and %s" % (field, t.nodes[node].path or "<root>",
+                                t.nodes[node].type_qname, self.shape_inf.why(node)))
+            vals, self.partners[node] = got
+            pins = [x for x in pins if x[1].slot not in vals or x[1].node != node]
+            pins += [(i, v, vals[v.slot]) for i, v in enumerate(cone.vars)
+                     if v.node == node and v.slot in vals]
         if not picks and not apart and t.reuse and \
                 self._reuse(node, cone, enabled, pins):
             pass
@@ -2090,6 +2121,11 @@ class Activation:
             # objects, tried in a seeded order (D-B5); the first the cone
             # accepts is picked.
             pk = picks[0]
+            if self.shape_inf.pending(node):
+                # G4b: the rest of its arrangement runs first
+                if not self._in_atomic(node, site):
+                    return self.shape_inf.next(node, site, seed, frame, cone, pins)
+                self.shape_inf.drop(node)
             var_of = {v.slot: i for i, v in enumerate(cone.vars) if v.node == node}
             tried = 0
             for pid, obj in self._candidates(pk, seed):
@@ -2121,22 +2157,19 @@ class Activation:
                 n = t.nodes[node]
                 pools = ", ".join(sorted({"%s@%d" % (t.pools[p].name, t.pools[p].inst)
                                           for _, p in pk.pools}))
-                inferred = self.infer_tried.get(node, [])
+                shaped = self.shape_inf.why(node)
                 msg = (
                     "no object output to %s so far satisfies buffer input %r of "
                     "traversal %r (%s) (%d tried), and %s" % (
                         pools, pk.ref, n.path or "<root>", n.type_qname, tried,
-                        ("no inferred producer made one that does (tried %s)"
-                         % ", ".join("%s (%s)" % (t.nodes[q].path, t.nodes[q].type_qname)
-                                     for q in inferred)) if inferred
-                        else "no action is inferred inside an atomic block (11.3.7)"
+                        "no action is inferred inside an atomic block (11.3.7)"
                         if self._in_atomic(node, site)
+                        else shaped if shaped is not None
                         else "no action can be inferred to produce one"))
-                why, core = self._why_producers(node, site, inferred, cone, pins)
                 if tried:
-                    why += self._pick_cut_hint(node, pk)
-                e = ScopeUnsatError(msg + why)
-                e.core = core
+                    msg += self._pick_cut_hint(node, pk)
+                e = ScopeUnsatError(msg)
+                e.core = []
                 raise e
         self._solved(node, site, frame)
 
@@ -2162,6 +2195,7 @@ class Activation:
         for q in self.infer_tried.pop(node, ()):
             self.infer_on.discard(q)
         self.chains.done(node)
+        self.shape_inf.done(node)
         self.commit(node, site)
         if node == 0:
             # The root's solve chose each state pool's initial object.
@@ -2685,20 +2719,98 @@ class Activation:
                 return p
         return None
 
-    def _unfed(self, scope: int, seed: int, comp, all_picks: bool = False):
+    def par_infer(self, scope: int, seed: int, comp) -> Optional[int]:
+        """G5: entry to parallel *scope*. An action inferred for a
+        traversal in one of its branches may run anywhere before that
+        traversal (LRM 3.1 p. 57, Figure 1), so before the parallel too:
+        the producers of a traversal whose arrangement cannot be made in
+        its branch (each of its candidates locks an instance the branch's
+        footprint leaves it none of, say) are arranged with the parallel's
+        footprints set aside, and run now, one by one, the block entered
+        again after each (as ``atomic_infer`` does). A traversal whose
+        arrangement can be made in its branch keeps it there, as before.
+        Only a traversal whose inferred candidates lock a pool the
+        branches share is asked. (*comp*: the entering frame's component
+        instance.)"""
+        t = self.t
+        par = t.par.get(scope)
+        if par is None or faults.on("par-hoist"):
+            return None
+        for x in [x for x, sc in self.hoisted.items() if sc == scope]:
+            del self.hoisted[x]
+        only = self._hoist_cands(scope)
+        if not only:
+            return None
+        si = self.shape_inf
+        for need in self._unfed(scope, seed, comp, par=only):
+            c, st, infer_nodes, _, at, cone, pins = need
+            if not si.pending(c):
+                snap, comps = si.snapshot(), dict(self.infer_comp)
+                if si._arrange(c, st, seed, cone, pins, comp=at.comp) is not None:
+                    si.restore(snap)
+                    self.infer_comp.clear()
+                    self.infer_comp.update(comps)
+                    continue                 # it can be made in its branch
+                si.restore(snap)
+                self.infer_comp.clear()
+                self.infer_comp.update(comps)
+                self._hoisting = scope
+                try:
+                    p = self._infer_next(*need, pre=True)
+                finally:
+                    self._hoisting = None
+                if p is None:
+                    # nothing before the parallel either: its own solve
+                    # arranges (and says why it cannot) as before
+                    si.restore(snap)
+                    self.infer_comp.clear()
+                    self.infer_comp.update(comps)
+                    continue
+            else:
+                p = self._infer_next(*need, pre=True)
+            if p is not None:
+                self.hoisted[p] = scope
+                return p
+        return None
+
+    def _hoist_cands(self, scope: int) -> frozenset:
+        """The traversals in parallel *scope*'s branches that may have an
+        action inferred through shapes which locks a pool its branches
+        share (``par_infer``); per table."""
+        t = self.t
+        memo = t.__dict__.setdefault("_hoist_cands", {})
+        got = memo.get(scope)
+        if got is None:
+            shared = t.par[scope].shared
+            nodes = self.shape_inf.nodes
+            got = set()
+            for st in t.scope_sites[scope]:
+                c = t.sites[st][1]
+                for pk in t.nodes_picks[c]:
+                    nids = {p for _, ns in pk.infer_nodes for p in ns}
+                    if any(p in nodes and cl.lock and pid in shared
+                           for p in nids for cl in t.claims[p] for _, pid in cl.pools):
+                        got.add(c)
+            got = memo[scope] = frozenset(got)
+        return got
+
+    def _unfed(self, scope: int, seed: int, comp, all_picks: bool = False,
+               par: Optional[frozenset] = None):
         """The traversals of *scope* (in site order) whose buffer input no
         completed object fits (or whose state input the current object does
         not satisfy), each as the arguments ``_infer_next`` takes for it.
         A traversal an explicit action earlier in the block may feed is
         left out. Only inputs with inferred candidates count, unless
         *all_picks* (then ``infer_nodes`` may be empty). (*comp*: the
-        entering frame's component instance.)"""
+        entering frame's component instance.) *par* (G5, ``par_infer``):
+        only these traversals, and an action earlier in the block feeds one
+        only if it is not concurrent with it."""
         t = self.t
         sites = [st for st in t.scope_sites[scope]
                  if t.tree.nodes[t.sites[st][1]].inferred_for is None]
         for k, st in enumerate(sites):
             c = t.sites[st][1]
-            if c not in t.cone_of:
+            if c not in t.cone_of or par is not None and c not in par:
                 continue
             pk = next((x for x in t.nodes_picks[c] if all_picks or x.infer_nodes), None)
             si = [x for _, by in getattr(t.tree.nodes[c], "state_infer", ()) for x in by]
@@ -2707,7 +2819,7 @@ class Activation:
             if pk is not None:
                 mine = {p for _, p in pk.pools}
                 if any(mine & {p for w in t.buffer_writes[t.sites[o][1]] for _, p in w.pools}
-                       for o in sites[:k]):
+                       for o in sites[:k] if par is None or t.concurrent(o, st) is None):
                     continue
             cone = t.cones[t.cone_of[c]]
             enabled = self._enabled(cone, c, st)
@@ -2748,7 +2860,8 @@ class Activation:
         what the probe in ``_infer_next`` found stands."""
         t = self.t
         pk = next((x for x in t.nodes_picks[c]), None)
-        if pk is None:
+        if pk is None or p in self.shape_inf.nodes:
+            # G4b: the arrangement that chose *p* served *c* already
             return True
         enabled = self._enabled(cone, c, st)
         blob = t.blob(cone, enabled)
@@ -2961,7 +3074,7 @@ class Activation:
                     continue
                 probed.add(node)
                 tn = t.tree.nodes[node]
-                if (t.nodes_picks[node] or getattr(tn, "stream_infer", None)
+                if (t.nodes_picks[node] or node in self.shape_inf.streams
                         or getattr(tn, "state_infer", None)
                         or t.addr_claims[node] or node in t.inferred
                         or node not in t.cone_of):
@@ -2994,6 +3107,7 @@ class Activation:
             outer = chain[chain.index(scope) + 1:] if scope in chain else chain
             on, tried = set(self.infer_on), self.infer_tried.get(c)
             saved = None if tried is None else list(tried)
+            shaped = self.shape_inf.snapshot()
             self.infer_tried[c] = []
             try:
                 pre = not any(sc in t.atomic for sc in outer)
@@ -3002,6 +3116,7 @@ class Activation:
                     if p is None or self._fed_by(c, st, p, need[5], need[6], seed):
                         break
             finally:
+                self.shape_inf.restore(shaped)
                 self.infer_on.clear()
                 self.infer_on.update(on)
                 if saved is None:
@@ -3119,16 +3234,20 @@ class Activation:
                     pre: bool = False) -> Optional[int]:
         """M9a3: no completed object fits a buffer input of *node* (M9a5: or
         its state input's current object does not): the next of
-        *infer_nodes* (``(instance, [node, ...])``) to run first (its
-        constraints turned on), in an order drawn from *seed* among those
-        not tried yet for this solve whose constraints and *node*'s can
-        hold together (a probe solve) -- None when none is left. A
-        producer whose object did not fit is turned off again
-        (chronological retry). Inside an atomic block none is, unless
-        *pre*: the block's entry choosing them for it (M9a7)."""
+        *infer_nodes* (``(instance, [node, ...])``) to run first -- None
+        when none is left. A buffer input's are shape nodes, and the next
+        is its arrangement's (G4d, ``shape_infer``). A state input's are
+        writers: the next has its constraints turned on, in an order drawn
+        from *seed* among those not tried yet for this solve whose
+        constraints and *node*'s can hold together (a probe solve); a
+        writer whose object did not fit is turned off again (chronological
+        retry). Inside an atomic block none is, unless *pre*: the block's
+        entry choosing them for it (M9a7)."""
         import random
         if not infer_nodes or (not pre and self._in_atomic(node, site)):
             return None
+        if self.shape_inf.owns(infer_nodes):
+            return self.shape_inf.next(node, site, seed, frame, cone, pins)
         comp = getattr(frame, "comp", None)
         insts = [nids for k, nids in infer_nodes if k == comp]
         if not insts:
@@ -3154,43 +3273,6 @@ class Activation:
                 return p
             self.infer_on.discard(p)
         return None
-
-    def _stream_pick(self, node, site, seed, frame, cone, pins) -> List[int]:
-        """M9a6b: a stream reference of *node* with no partner in the
-        activity: one of its inferred partners (``stream_infer``) is turned
-        on, in an order drawn from *seed* among those whose constraints and
-        *node*'s can hold together (a probe solve). The partners are
-        started with *node* once it commits."""
-        import random
-        t = self.t
-        comp = getattr(frame, "comp", None)
-        picked = []
-        for field, by in t.tree.nodes[node].stream_infer:
-            for _, nids in by:
-                for q in nids:
-                    self.infer_on.discard(q)   # last traversal's partner
-            insts = [nids for k, nids in by if k == comp]
-            if not insts and len(by) == 1:
-                insts = [by[0][1]]
-            left = [q for nids in insts for q in nids]
-            random.Random(seed).shuffle(left)
-            for q in left:
-                self.infer_on.add(q)
-                enabled = self._enabled(cone, node, site)
-                if self._attempt(node, cone, t.blob(cone, enabled), pins, seed,
-                                 write=False) is not None:
-                    picked.append(q)
-                    break
-                self.infer_on.discard(q)
-            else:
-                n = t.nodes[node]
-                raise ScopeUnsatError(
-                    "stream %r of traversal %r (%s) has no partner in the activity, "
-                    "and no inferred partner can take its object (tried %s)" % (
-                        field, n.path or "<root>", n.type_qname,
-                        ", ".join("%s (%s)" % (t.nodes[q].path, t.nodes[q].type_qname)
-                                  for q in left) or "none"))
-        return picked
 
     def _chain_probe(self, node, site, chain, seed, cone, pins) -> bool:
         """M9a5c: whether the last writer of *chain* (inferred nodes, run
@@ -3356,35 +3438,6 @@ class Activation:
         if given:
             text += "; given " + ", ".join("%s=%s" % g for g in given)
         return text, [c.loc for c in core]
-
-    #: Inferred producers explained in a buffer input's unsat message (each
-    #: costs a solve per constraint in force).
-    WHY_PRODUCERS = 4
-
-    def _why_producers(self, node, site, inferred, cone, pins) -> Tuple[str, list]:
-        """Why each producer *inferred* for *node* (tried, none accepted)
-        cannot make an object it accepts: the chain of inferred nodes it
-        would end, and the constraints across them that conflict."""
-        t = self.t
-        chain = [node]
-        while getattr(t.tree.nodes[chain[0]], "inferred_for", None) is not None \
-                and t.tree.nodes[chain[0]].parent is not None:
-            chain.insert(0, t.tree.nodes[chain[0]].parent)
-        out, locs = [], []
-        for q in inferred[:self.WHY_PRODUCERS]:
-            on = q not in self.infer_on
-            self.infer_on.add(q)
-            try:
-                enabled = self._enabled(cone, node, site)
-                text, core = self._conflict(cone, enabled,
-                                            self._infer_pins(node, q, cone, pins))
-            finally:
-                if on:
-                    self.infer_on.discard(q)
-            path = " <- ".join(t.nodes[x].type_qname for x in chain + [q])
-            out.append("%s: %s" % (path, text or "no conflict found"))
-            locs += [x for x in core if x not in locs]
-        return ("; " + "; ".join(out)) if out else "", locs
 
     def _owner(self, cone, i) -> str:
         n = self.t.nodes[cone.constraints[i].owner]
