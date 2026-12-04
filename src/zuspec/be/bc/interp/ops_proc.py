@@ -103,7 +103,10 @@ def _op_ld_field(frame, ins, model):
 def _op_st_field(frame, ins, model):
     if frame.obj is None:
         raise VMError("ST_FIELD with no active object")
-    frame.obj.set_field(frame.base + ins.args[1], _get(frame, ins.args[0]))
+    slot = frame.base + ins.args[1]
+    frame.obj.set_field(slot, _get(frame, ins.args[0]))
+    if frame.act is not None:
+        frame.act.dirty.append(slot)          # the activation's witness check
 
 
 def _comp_slot(frame, ins) -> int:
@@ -289,8 +292,9 @@ _PROC = {
     Op.AND: _binop(lambda a, b: a & b),
     Op.OR: _binop(lambda a, b: a | b),
     Op.XOR: _binop(lambda a, b: a ^ b),
-    Op.SHL: _binop(lambda a, b: a << (b & 63)),
-    Op.SHR: _binop(lambda a, b: a >> (b & 63)),
+    # A count of 64 or more (unsigned) vacates every bit (LRM 8.5.7).
+    Op.SHL: _binop(lambda a, b: a << b if b < 64 else 0),
+    Op.SHR: _binop(lambda a, b: a >> b if b < 64 else 0),
     Op.NEG: _op_neg,
     Op.NOT: _op_not,
     Op.CMP_EQ: _cmp(lambda a, b: a == b),

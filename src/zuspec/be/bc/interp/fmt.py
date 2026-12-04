@@ -2,9 +2,8 @@
 fmt.py -- PSS string formatting (LRM 21.1.1), for ``message()``.
 
 ``%[flags][width][.precision]format`` with flags ``- + space # 0`` and formats
-``d u x X o b B n s e E f g G`` plus ``%%``. ``%p`` is not supported (bc has
-no chandle values to print) and is rejected when the format is registered, not
-at run time.
+``d u x X o b B n s p e E f g G`` plus ``%%``. ``%p`` prints a chandle in
+hexadecimal with a leading ``0x``.
 
 Each value arrives as the 64-bit canonical register the lowering produced plus
 its static type (:meth:`..lower.types.T.descriptor`), which is what decides how
@@ -22,6 +21,7 @@ it prints:
   holds the value's binary64 bits.
 """
 
+import functools
 import re
 
 from .ops_proc import bits_to_float
@@ -60,8 +60,6 @@ def parse_format(fmt: str) -> List[Spec]:
                 raise ValueError(f"malformed '%%' at offset {j}")
             i = m.end()
             continue
-        if conv == "p":
-            raise ValueError(f"%{conv} is not supported by bc")
         prec = m.group("prec")
         out.append(Spec(j, m.end(), m.group("flags"),
                         int(m.group("width")) if m.group("width") else None,
@@ -79,6 +77,11 @@ def _signed(v: int, width: int) -> int:
     return v - (1 << width) if v & (1 << (width - 1)) else v
 
 
+#: conversions whose plain form is Python's (a negative %d keeps its '-';
+#: %u, %x and %o are of an unsigned value)
+_PLAIN = {"d": "d", "u": "d", "x": "x", "X": "X", "o": "o", "b": "b", "B": "b"}
+
+
 def _render_int(spec: Spec, value: int, desc: dict) -> str:
     width = max(1, int(desc.get("width", 64)))
     if spec.conv == "d" and desc.get("signed", True):
@@ -87,6 +90,11 @@ def _render_int(spec: Spec, value: int, desc: dict) -> str:
         n = _signed(value, width)
     else:
         n = _unsigned(value, width)
+    if not spec.flags and spec.width is None and spec.prec is None:
+        # the common plain %d/%u/%x: no padding, prefix or sign flag
+        f = _PLAIN.get(spec.conv)
+        if f is not None:
+            return format(n, f)
     neg = n < 0
     mag = -n if neg else n
     base = {"d": 10, "u": 10, "x": 16, "X": 16, "o": 8, "b": 2, "B": 2}[spec.conv]
@@ -106,13 +114,11 @@ def _render_int(spec: Spec, value: int, desc: dict) -> str:
     return _pad(spec, sign + body)
 
 
+_BASE_FMT = {10: "d", 16: "x", 8: "o", 2: "b"}
+
+
 def _digits(n: int, base: int, upper: bool) -> str:
-    if n == 0:
-        return "0"
-    s = ""
-    while n:
-        s = "0123456789abcdef"[n % base] + s
-        n //= base
+    s = format(n, _BASE_FMT[base])      # n >= 0
     return s.upper() if upper else s
 
 
@@ -137,9 +143,15 @@ def _render_float(spec: Spec, value: float) -> str:
     return (f + spec.conv) % value
 
 
+@functools.lru_cache(maxsize=1024)
+def _specs(fmt: str) -> tuple:
+    # A run prints few formats many times; parsing one is most of a message.
+    return tuple(parse_format(fmt))
+
+
 def format_message(fmt: str, descs: Sequence[dict], values: Sequence[int],
                    strings: Sequence[str]) -> str:
-    specs = parse_format(fmt)
+    specs = _specs(fmt)
     if len(specs) != len(values):
         raise ValueError(f"{len(specs)} format specifier(s) for {len(values)} argument(s)")
     out = []
@@ -171,6 +183,11 @@ def format_message(fmt: str, descs: Sequence[dict], values: Sequence[int],
                 out.append(_render_text(spec, names[0]))
             else:
                 raise ValueError("%n formats only an enum or a bool")
+        elif spec.conv == "p":
+            # 21.1.1: a chandle in hexadecimal with a leading 0x.
+            if kind != "chandle":
+                raise ValueError("%p formats only a chandle")
+            out.append(_pad(spec, "0x%x" % _unsigned(v, 64)))
         elif spec.conv == "s":
             if kind != "string":
                 raise ValueError("%s formats only a string")

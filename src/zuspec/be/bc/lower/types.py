@@ -72,6 +72,8 @@ class StructT:
     """
     leaves: Tuple[Tuple[Tuple[str, ...], T], ...]
     name: Optional[str] = None
+    #: the names of the struct types it derives from, nearest first (8.3)
+    bases: Tuple[str, ...] = dc.field(default=(), compare=False)
 
     kind = "struct"
     is_bool = False
@@ -171,20 +173,32 @@ def from_datatype(dt) -> T:
         # where a handle is its address (bc procedural gaps B-D6).
         return CHANDLE
     if cn in ("DataTypeList", "DataTypeSet", "DataTypeMap"):
-        # a heap handle (spec/heap.md; 0 = the empty collection); keys are
-        # scalars or strings; elements and values may also be collections,
+        # a heap handle (spec/heap.md; 0 = the empty collection); keys,
+        # elements and values may be scalars, strings or collections,
         # which the outer one owns (F6.10c3; structs: F6.10c)
         kind = {"DataTypeList": "list", "DataTypeSet": "set", "DataTypeMap": "map"}[cn]
         parts = []
         for f in (("key_type", "value_type") if kind == "map" else ("element_type",)):
             et = getattr(dt, f, None)
             try:
-                el = from_datatype(et) if et is not None else None
+                el = (None if et is None else value_type(et)
+                      if f != "key_type" else from_datatype(et))
             except LoweringError:
                 el = None
-            ok = ("int", "bool", "enum", "string") + (
-                COLLECTIONS if f != "key_type" else ())
-            if el is None or isinstance(el, StructT) or el.kind not in ok:
+            # a collection key is held by value, compared by contents (3h3)
+            ok = ("int", "bool", "enum", "string", "compref") + COLLECTIONS
+            if isinstance(el, StructT):
+                # held by value as a nested heap list of its leaves, one int
+                # cell each (3h2): a string or collection leaf would need a
+                # cell of its own kind
+                bad = [p for p, t in el.leaves
+                       if t.kind not in ("int", "bool", "enum", "float")]
+                if bad:
+                    raise LoweringError(
+                        f"{kind}s of struct {el.name or ''} with a string or "
+                        f"collection field ({'.'.join(bad[0])}) are not "
+                        f"supported by bc yet")
+            elif el is None or el.kind not in ok:
                 what = getattr(el, "kind", None) or type(et).__name__.replace("DataType", "").lower()
                 raise LoweringError(f"{kind}s of {what} "
                                     f"are not supported by bc yet")
@@ -211,7 +225,12 @@ def value_type(dt, types=None):
         except LoweringError as e:
             raise LoweringError(f"struct {getattr(st, 'name', '')!s} field "
                                 f"{leaf.name}: {e}")
-    return StructT(tuple(leaves), getattr(st, "name", None))
+    bases, b = [], getattr(st, "super", None)
+    while b is not None and len(bases) < 64:
+        b = layout.resolve(b, types)
+        bases.append(getattr(b, "name", None))
+        b = getattr(b, "super", None)
+    return StructT(tuple(leaves), getattr(st, "name", None), tuple(bases))
 
 
 def merge(a: T, b: T) -> T:

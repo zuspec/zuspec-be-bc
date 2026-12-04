@@ -518,7 +518,7 @@ RECORDS: List[Record] = [
             Field("size", "u32", comment="object slots"),
             Field("root", "u32", comment="string"),
             Field("type", "u32", comment="string: root action type"),
-            Field("flags", "u32", comment="bit 0: lookahead"),
+            Field("flags", "u32", comment="bit 0: lookahead; bit 1: shape0 ends with same-object ties"),
             Field("node0", "u32"),
             Field("n_nodes", "u32"),
             Field("scope0", "u32"),
@@ -533,7 +533,7 @@ RECORDS: List[Record] = [
             Field("n_names", "u32"),
             Field("init0", "u32"),
             Field("n_init", "u32"),
-            Field("_pad", "u32"),
+            Field("shape0", "u32", comment="u32 list: the shapes an arrangement reads (G7), 0 = none; its first word counts the streams partnered through them"),
         ),
         doc=("One activation (80 bytes; ACT section)."),
     ),
@@ -639,7 +639,7 @@ RECORDS: List[Record] = [
     Record(
         "zbc_actcon",
         (
-            Field("kind", "u32", comment="0 type, 1 activity, 2 with, 3 comp"),
+            Field("kind", "u32", comment="0 type, 1 activity, 2 with, 3 comp, 4 infer, 5 flow"),
             Field("owner", "u32"),
             Field("scope", "u32", comment="0xFFFFFFFF = none"),
             Field("site", "u32", comment="0xFFFFFFFF = none"),

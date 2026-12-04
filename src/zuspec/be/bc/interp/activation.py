@@ -58,6 +58,7 @@ never repeats the last one's values (B6e).
 from __future__ import annotations
 
 import dataclasses as dc
+import os
 import types
 from collections import deque
 from typing import Deque, Dict, List, Optional, Tuple
@@ -70,8 +71,15 @@ from zuspec.ir.core.expr_phase2 import ExprIfExp as _IfExpP2
 from . import faults
 from .ops_proc import VMError
 from .solve_cache import SolveBudgetError
+from .state_chain import FALLBACK as FALLBACK_CHAIN
 
 _MASK64 = (1 << 64) - 1
+#: Piece signatures one run keeps memoized before starting over
+_MAX_SIGS = 4096
+#: The largest slice (constraints met plus variables) ``Activation._slice``
+#: remembers per node: a larger one is no O(1) piece, and a memo per node of
+#: a chain's tail would hold O(N^2)
+MEMO_SLICE = 256
 
 
 class ScopeUnsatError(VMError):
@@ -114,12 +122,21 @@ class _Par:
 @dc.dataclass
 class _Witness:
     """The last solution of a cone: the constraints it satisfied, every
-    variable's value, the variables it chose (not pinned), and the nodes that
-    have taken their values from it."""
+    variable's value (a list), or a slice's (a dict by cone index), the
+    variables it chose (not pinned), and the nodes that have taken their
+    values from it."""
     enabled: frozenset
-    values: list
+    values: object
     free: frozenset
     taken: set
+    #: ``Activation.epoch`` and ``Activation._env()`` when it was solved:
+    #: while both stand, no constraint has come into force since and no
+    #: variable has become free again (``Activation._fast``)
+    epoch: int = -1
+    env: tuple = ()
+    #: :attr:`enabled` in order, made on first use (a node's solve reports
+    #: it, and sorting it per traversal made a chain O(N^2))
+    order: Optional[tuple] = None
 
 
 @dc.dataclass
@@ -295,32 +312,89 @@ class ActivationTable:
             self.node_sites[target].append(sid)
         # A block's own nested blocks (same node), for its reset.
         sub_scopes: List[List[int]] = [[] for _ in self.scopes]
+        #: scope -> the blocks of its node it is nested in, itself first
+        outer: List[List[int]] = []
         for sid, sc in enumerate(tree.scopes):
+            outer.append([sid])
             p = sc.parent
             while p is not None and tree.scopes[p].node == sc.node:
                 sub_scopes[p].append(sid)
+                outer[sid].append(p)
                 p = tree.scopes[p].parent
+        # Each list below is filled by one pass over the sites (scopes),
+        # each added to its holders': a written-out sequence of N
+        # traversals made them N^2 (cut-points.md §8 step 6).
         #: scope -> the sites in it or in its nested blocks
-        self.scope_sites: List[List[int]] = [
-            [st for st, (_, _, ssc) in enumerate(self.sites)
-             if ssc == sc or ssc in set(sub_scopes[sc])]
-            for sc in range(len(self.scopes))]
+        self.scope_sites: List[List[int]] = [[] for _ in self.scopes]
+        for st, (_, _, ssc) in enumerate(self.sites):
+            for sc in outer[ssc]:
+                self.scope_sites[sc].append(st)
         self.scope_nested = sub_scopes
-        #: node -> the sites and scopes of its subtree's activities
-        self.subtree_sites: List[List[int]] = []
-        self.subtree_scopes: List[List[int]] = []
+        #: node -> itself and the nodes above it
+        up: List[List[int]] = []
         for i in range(n):
-            sub = set(self.subtree[i])
-            self.subtree_sites.append(
-                [st for st, (owner, _, _) in enumerate(self.sites) if owner in sub])
-            self.subtree_scopes.append(
-                [sc.id for sc in tree.scopes if sc.node in sub])
+            up.append([])
+            x = i
+            while x is not None:
+                up[i].append(x)
+                x = self.nodes[x].parent
+        #: node -> the sites and scopes of its subtree's activities
+        self.subtree_sites: List[List[int]] = [[] for _ in range(n)]
+        self.subtree_scopes: List[List[int]] = [[] for _ in range(n)]
+        for st, (owner, _, _) in enumerate(self.sites):
+            for a in up[owner]:
+                self.subtree_sites[a].append(st)
+        for sc in tree.scopes:
+            for a in up[sc.node]:
+                self.subtree_scopes[a].append(sc.id)
         #: cone id -> (base blob, one blob per constraint); filled on first
         #: use, or from the image (ACT) when the constraints are not kept
         self._blobs: Dict[int, Tuple[bytes, List[bytes], set]] = {}
+        #: cone id -> the variables each constraint reads (:meth:`con_vars`)
+        self._con_vars: Dict[int, List[Tuple[int, ...]]] = {}
+        #: cone id -> its variables as a solve problem declares them (a cone
+        #: with no list, whose declarations depend on nothing else)
+        self._plain: Dict[int, list] = {}
+        self._arrays: Dict[int, list] = {}
+        self._by_node: Dict[int, dict] = {}
+        #: True solves each traversal's slice of its cone (K1, pssc
+        #: cut-points.md §8 step 4). On by default (owner ruling,
+        #: 2026-12-01, step 6b): a slice draws other values than the whole
+        #: cone on the same seed, and a table read from an image (no
+        #: constraint IR) or the C engine solve whole cones, so they match
+        #: an in-memory run only with this False, until they slice too
+        self.slicing = True
+        self._sliceable: Dict[int, bool] = {}
+        self._var_cons: Dict[int, tuple] = {}
+        self._own_free: Dict[tuple, frozenset] = {}
+        #: True lets a traversal take its values from its cone's witness
+        #: without the slice walk when nothing since the witness's solve can
+        #: have changed what the walk would find (step 6c,
+        #: ``Activation._fast``). False is for comparison only.
+        self.fast = True
+        #: test only: make the slice walk too after each fast reuse and
+        #: require that it reuses the witness as well
+        self.check_fast = bool(os.environ.get("ZSP_BC_CHECK_FAST"))
+        self._fast_ok: Dict[int, bool] = {}
+        self._slot_vars: Optional[Dict[int, list]] = None
+        self._recheck: Dict[int, list] = {}
+        #: (cone id, constraints, variables) -> the slice's blob
+        self._slice_blobs: Dict[tuple, bytes] = {}
+        self._readn: Dict[int, tuple] = {}
         #: (cone id, constraints in force) -> one blob, when a soft or dist
         #: constraint is in force (see :meth:`blob`)
         self._whole: Dict[tuple, bytes] = {}
+        #: (cone id, constraints in force) -> what :meth:`blob` returns: a
+        #: run meets few such signatures and solves each many times
+        #: (pssc ``docs/design/long-scenario-bench.md`` §3)
+        self._sigs: Dict[tuple, Tuple[bytes, ...]] = {}
+        #: cone id -> :meth:`gates`, :meth:`attrs`; (cone id, node) ->
+        #: :meth:`mine`, :meth:`writes`
+        self._gates: Dict[int, List[tuple]] = {}
+        self._attrs: Dict[int, List[tuple]] = {}
+        self._mine: Dict[tuple, List[tuple]] = {}
+        self._writes: Dict[tuple, List[tuple]] = {}
+        self._pinnable: Dict[tuple, List[tuple]] = {}
         #: cone id -> constraint text, from the image (see :meth:`con_text`)
         self._texts: Dict[int, List[str]] = {}
 
@@ -369,6 +443,18 @@ class ActivationTable:
                 chain.append(scope)
                 scope = tree.scopes[scope].parent
             self.site_chain.append(chain)
+        #: site -> the site whose branch it is in, in a parallel its scope
+        #: is: an inferred producer's is its consumer's (it runs before
+        #: the consumer, in the consumer's branch), any other site its own
+        self.site_home: List[int] = list(range(len(self.sites)))
+        for sid, (_, target, scope) in enumerate(self.sites):
+            x = target
+            while tree.nodes[x].inferred_for is not None:
+                x = tree.nodes[x].inferred_for[0]
+            if x != target:
+                home = next((s for s in self.node_sites[x] if self.sites[s][2] == scope), None)
+                if home is not None:
+                    self.site_home[sid] = home
         #: M9a7: the atomic blocks: nothing is inferred inside one (11.3.7)
         self.atomic = {i for i, sc in enumerate(tree.scopes)
                        if sc.kind == SC.ScopeKind.ATOMIC}
@@ -403,10 +489,11 @@ class ActivationTable:
                 continue
             branches = []
             keys = [c for c in kids.get(par.id, ()) if tree.scopes[c].node == par.node]
-            keys += [("site", st.id) for st in tree.sites if st.scope == par.id]
+            keys += [("site", st.id) for st in tree.sites
+                     if st.scope == par.id and self.site_home[st.id] == st.id]
             for key in keys:
                 if isinstance(key, tuple):
-                    sites = [key[1]]
+                    sites = [s for s in range(len(self.sites)) if self.site_home[s] == key[1]]
                 else:
                     inside, todo = set(), [key]
                     while todo:
@@ -447,8 +534,8 @@ class ActivationTable:
             for i, sc in enumerate(ca):
                 if sc in sb:
                     j = cb.index(sc)
-                    below_a = ca[i - 1] if i else ("site", a)
-                    below_b = cb[j - 1] if j else ("site", b)
+                    below_a = ca[i - 1] if i else ("site", self.site_home[a])
+                    below_b = cb[j - 1] if j else ("site", self.site_home[b])
                     if self.concurrent_scope[sc] and below_a != below_b:
                         out = sc
                     break
@@ -496,6 +583,17 @@ class ActivationTable:
         ctx.get_values(ids, out, n)
         return list(out)
 
+    def slice_values(self, ctx, n: int) -> list:
+        """Variables 0..*n*-1 of *ctx*'s last solution, in one read."""
+        arrs = self._readn.get(n)
+        if arrs is None:
+            import ctypes
+            arrs = self._readn[n] = ((ctypes.c_uint32 * n)(*range(n)),
+                                     (ctypes.c_int64 * n)())
+        ids, out = arrs
+        ctx.get_values(ids, out, n)
+        return list(out)
+
     # -- the problem of one set of constraints in force ----------------------
 
     def blob(self, cone: _Cone, enabled: Tuple[int, ...]) -> Tuple[bytes, ...]:
@@ -509,22 +607,46 @@ class ActivationTable:
         only the hard constraints of an added blob, so a set in force with
         one of them is one blob of the whole problem (F3.2b; not from an
         image, which keeps no constraints)."""
+        key = (cone.id, enabled)
+        got = self._sigs.get(key)
+        if got is None:
+            if len(self._sigs) >= _MAX_SIGS:
+                self._sigs.clear()          # a run with unbounded signatures
+            got = self._sigs[key] = self._blob(cone, enabled)
+        return got
+
+    def _blob(self, cone: _Cone, enabled: Tuple[int, ...]) -> Tuple[bytes, ...]:
         parts = self._blobs.get(cone.id)
         if parts is None:
             from ..lower.constraints import build_solve_blob, solve_blob_vars
+            # A constraint's blob declares only the variables it reads (an
+            # added blob may leave the base's others undeclared), so the
+            # blobs of a cone cost its constraints' size, not constraints
+            # times variables (cut-points.md §8 step 4). A cone with a list
+            # declares every variable, as its handle numbers them.
+            own = (None if any(v.array for v in cone.vars) else self.con_vars(cone))
             # A constraint with selectors (an `||` over `&&`s, as an
             # executor claim's match) declares them past the base's
             # variables, so two such would number theirs alike (-4). The
             # base declares a spare 1-bit variable per selector of every
             # constraint, and each constraint's blob the spares of those
             # before it: its selectors land on spares of its own, which
-            # any engine adds in any order (F8.6c2).
+            # any engine adds in any order (F8.6c2). Such a blob declares
+            # every variable, so its selectors number past them.
             n = solve_blob_vars(self._problem(cone, ()))
-            k = [solve_blob_vars(self._problem(cone, (i,))) - n
-                 for i in range(len(cone.constraints))]
+            k = []
+            for i in range(len(cone.constraints)):
+                only = None if own is None else own[i]
+                k.append(solve_blob_vars(self._problem(cone, (i,), only=only))
+                         - (n if only is None else len(only)))
             base, _ = build_solve_blob(self._problem(cone, (), spare=sum(k)))
+            before = [0]                     # sum(k[:i]), not O(C) per constraint
+            for x in k:
+                before.append(before[-1] + x)
             parts = self._blobs[cone.id] = (base, [
-                build_solve_blob(self._problem(cone, (i,), spare=sum(k[:i])))[0]
+                build_solve_blob(self._problem(
+                    cone, (i,), spare=before[i],
+                    only=None if own is None or k[i] else own[i]))[0]
                 for i in range(len(cone.constraints))], {
                 i for i in range(len(cone.constraints)) if k[i]})
         if cone.constraints and any(
@@ -539,6 +661,79 @@ class ActivationTable:
             return (whole,)
         base, cons, _ = parts
         return (base,) + tuple(cons[i] for i in enabled)
+
+    def gates(self, cone: _Cone) -> List[tuple]:
+        """Per constraint of *cone*, what its being in force depends on
+        that the run does not change: ``(index, constraint, is an INFER
+        constraint, the inferred subtrees it reads, is a TYPE or COMP
+        constraint over its owner alone)``. ``_in_force`` asked this of
+        every constraint on every solve."""
+        g = self._gates.get(cone.id)
+        if g is None:
+            inf = self.inferred
+            K = SC.ScopeConstraintKind
+            g = self._gates[cone.id] = [
+                (i, c, c.kind == K.INFER,
+                 frozenset(inf[n] for n in (c.owner, *c.nodes) if n in inf),
+                 c.kind in (K.TYPE, K.COMP) and set(c.nodes) <= {c.owner})
+                for i, c in enumerate(cone.constraints)]
+        return g
+
+    def mine(self, cone: _Cone, node: int) -> List[tuple]:
+        """The variables of *cone* that are *node*'s, ``(index, var)``."""
+        key = (cone.id, node)
+        m = self._mine.get(key)
+        if m is None:
+            by = self._by_node.get(cone.id)
+            if by is None:
+                # one pass per cone, not one per node: a cone of N nodes
+                by = self._by_node[cone.id] = {}
+                for i, v in enumerate(cone.vars):
+                    by.setdefault(v.node, []).append((i, v))
+            m = self._mine[key] = by.get(node, [])
+        return m
+
+    @staticmethod
+    def _never_pinned(v, node: int) -> bool:
+        # a solve of *node* never pins *v*: its own rand variable that
+        # nothing else fixes
+        return (v.node == node and v.rand and v.live_from is None
+                and v.busy_pool is None and v.attr_pool is None
+                and v.comp_read is None and v.loop_local is None)
+
+    def pinnable(self, cone: _Cone, node: int) -> List[tuple]:
+        """``(index, var)`` of each variable of *cone* that
+        ``Activation._pin`` may pin when *node* is solved: all but *node*'s
+        own rand variables that nothing else fixes, which it never pins."""
+        key = (cone.id, node)
+        p = self._pinnable.get(key)
+        if p is None:
+            p = self._pinnable[key] = [
+                (i, v) for i, v in enumerate(cone.vars)
+                if not self._never_pinned(v, node)]
+        return p
+
+    def writes(self, cone: _Cone, node: int) -> List[tuple]:
+        """What a solve of *node* writes back: ``(index, slot, name)`` of
+        each of its scalar variables chosen (rand) or read (a state input),
+        name None for a state input. Not a resource's busy word or
+        attribute, which ``_keep_attrs`` and the claim write."""
+        key = (cone.id, node)
+        w = self._writes.get(key)
+        if w is None:
+            w = self._writes[key] = [
+                (i, v.slot, v.name if v.rand else None) for i, v in self.mine(cone, node)
+                if not v.array and (v.rand or v.live_from is not None)
+                and v.busy_pool is None and v.attr_pool is None]
+        return w
+
+    def attrs(self, cone: _Cone) -> List[tuple]:
+        """``(index, slot)`` of each resource attribute of *cone*."""
+        a = self._attrs.get(cone.id)
+        if a is None:
+            a = self._attrs[cone.id] = [(i, v.slot) for i, v in enumerate(cone.vars)
+                                        if v.attr_pool is not None]
+        return a
 
     def bound_blob(self, cone: _Cone, bounds: Dict[str, tuple]) -> Optional[bytes]:
         """A blob that keeps each rand variable of *cone* named in *bounds*
@@ -606,6 +801,7 @@ class ActivationTable:
         """Set a cone's blobs and constraint text read from the image."""
         # (no selector sets: an image keeps no constraints to rebuild one blob)
         self._blobs[cone_id] = (base, list(cons), set())
+        self._sigs.clear()
         self._texts[cone_id] = list(texts)
 
     def con_text(self, cone: _Cone, i: int) -> str:
@@ -637,20 +833,126 @@ class ActivationTable:
                 [(v.width, v.signed) for v in cone.vars if v.array])
         return h
 
+    def con_vars(self, cone: _Cone) -> List[Tuple[int, ...]]:
+        """Per constraint of *cone*, the indices of the cone variables it
+        reads, ascending."""
+        got = self._con_vars.get(cone.id)
+        if got is None:
+            at = {v.slot: k for k, v in enumerate(cone.vars)}
+            got = self._con_vars[cone.id] = [
+                tuple(sorted({at[s] for s in _slots_read(c.constraint, []) if s in at}))
+                for c in cone.constraints]
+        return got
+
+    # -- commit slicing (K1, cut-points.md §8 step 4) --------------------------
+
+    def sliceable(self, cone: _Cone) -> bool:
+        """Whether a solve in *cone* may solve a slice of it: the cone's
+        constraints are at hand (not an image's) and it reads no list."""
+        ok = self._sliceable.get(cone.id)
+        if ok is None:
+            ok = self._sliceable[cone.id] = not any(
+                c.constraint is None for c in cone.constraints) and not any(
+                v.array for v in cone.vars)
+        return ok and self.slicing
+
+    def fast_ok(self, cone: _Cone) -> bool:
+        """Whether ``Activation._fast`` may serve *cone*: no variable is
+        a resource's busy word or attribute, whose pins follow the pools
+        rather than the object, and none is a list."""
+        ok = self._fast_ok.get(cone.id)
+        if ok is None:
+            ok = self._fast_ok[cone.id] = not any(
+                v.busy_pool is not None or v.attr_pool is not None or v.array
+                for v in cone.vars)
+        return ok
+
+    def slot_vars(self) -> Dict[int, list]:
+        """Object slot -> ``(cone id, index, var)`` of each cone variable
+        held there."""
+        sv = self._slot_vars
+        if sv is None:
+            sv = self._slot_vars = {}
+            for cone in self.cones:
+                for i, v in enumerate(cone.vars):
+                    sv.setdefault(v.slot, []).append((cone.id, i, v))
+        return sv
+
+    def recheck(self, cone: _Cone) -> List[tuple]:
+        """``(index, var)`` of each variable of *cone* pinned to a value
+        outside the action object (a component attribute), which a write
+        to the object does not show."""
+        r = self._recheck.get(cone.id)
+        if r is None:
+            r = self._recheck[cone.id] = [(i, v) for i, v in enumerate(cone.vars)
+                                          if v.comp_read is not None]
+        return r
+
+    def var_cons(self, cone: _Cone) -> Tuple[List[List[int]], List[int]]:
+        """Per variable of *cone*, the constraints that read it; and the
+        constraints that read none."""
+        got = self._var_cons.get(cone.id)
+        if got is None:
+            by = [[] for _ in cone.vars]
+            none = []
+            for i, ks in enumerate(self.con_vars(cone)):
+                for k in ks:
+                    by[k].append(i)
+                if not ks:
+                    none.append(i)
+            got = self._var_cons[cone.id] = (by, none)
+        return got
+
+    def own_free(self, cone: _Cone, node: int) -> frozenset:
+        """The variables of *cone* a solve of *node* never pins: those of
+        its own the ``pinnable`` list leaves out."""
+        key = (cone.id, node)
+        got = self._own_free.get(key)
+        if got is None:
+            got = self._own_free[key] = frozenset(
+                i for i, v in self.mine(cone, node) if self._never_pinned(v, node))
+        return got
+
+    def slice_blob(self, cone: _Cone, cons: Tuple[int, ...], vs: Tuple[int, ...]) -> bytes:
+        """The problem of a slice of *cone*: variables *vs* (cone indices,
+        ascending), numbered 0.. in that order, and constraints *cons*."""
+        key = (cone.id, cons, vs)
+        got = self._slice_blobs.get(key)
+        if got is None:
+            from ..lower.constraints import build_solve_blob
+            if len(self._slice_blobs) >= _MAX_SIGS:
+                self._slice_blobs.clear()
+            cv = cone.vars
+            got = self._slice_blobs[key] = build_solve_blob(SC.ScSolveProblem(
+                vars=[SC.ScSolveVar(name=cv[k].name, var_id=j, slot=cv[k].slot,
+                                    width=cv[k].width, signed=cv[k].signed)
+                      for j, k in enumerate(vs)],
+                constraints=[cone.constraints[i].constraint for i in cons]))[0]
+        return got
+
     def _problem(self, cone: _Cone, enabled, pinned=frozenset(),
-                 spare: int = 0) -> SC.ScSolveProblem:
+                 spare: int = 0, only=None) -> SC.ScSolveProblem:
         # A list a constraint reads is an input array (F6.10d), so the
         # cone's scalars are solved by dv-solve's handle, the inputs (and
         # the variables *pinned*) as state. *spare*: 1-bit variables past
         # the cone's, as a selector is declared (see ``blob``); their slots
-        # are no field's.
-        arrays = [v for v in cone.vars if v.array]
-        vs = [SC.ScSolveVar(name=v.name, var_id=i, slot=v.slot,
-                            width=v.width, signed=v.signed,
-                            input=bool(arrays) and (not v.rand or k in pinned))
-              for i, (k, v) in enumerate((k, v) for k, v in enumerate(cone.vars)
-                                         if not v.array)]
-        vs += [SC.ScSolveVar(name=f"$sel{j}", var_id=len(vs) + j, slot=(1 << 30) + j,
+        # are no field's. *only*: the cone variables to declare (a cone with
+        # no list), each under its own id; None declares every one.
+        arrays = self._arrays.get(cone.id)
+        if arrays is None:                   # once per cone: asked per constraint
+            arrays = self._arrays[cone.id] = [v for v in cone.vars if v.array]
+        vs = None if arrays else self._plain.get(cone.id)
+        if vs is None:
+            vs = [SC.ScSolveVar(name=v.name, var_id=i, slot=v.slot,
+                                width=v.width, signed=v.signed,
+                                input=bool(arrays) and (not v.rand or k in pinned))
+                  for i, (k, v) in enumerate((k, v) for k, v in enumerate(cone.vars)
+                                             if not v.array)]
+            if not arrays:
+                self._plain[cone.id] = vs     # the same for every problem
+        n = len(vs)
+        vs = list(vs) if only is None else [vs[k] for k in only]
+        vs += [SC.ScSolveVar(name=f"$sel{j}", var_id=n + j, slot=(1 << 30) + j,
                              width=1, signed=False) for j in range(spare)]
         return SC.ScSolveProblem(
             vars=vs,
@@ -684,6 +986,9 @@ class Activation:
         self.occ: List[Optional[int]] = [None] * len(table.nodes)
         #: state pool -> its current object's flow id in :attr:`plan`
         self.state_cur: Dict[int, int] = {}
+        #: state pool -> the node that output its current object (for the
+        #: inexact-cut hint of an unsat state read)
+        self.state_by: Dict[int, int] = {}
         #: flow bind index -> the flow id one side of it opened, until the
         #: other side commits
         self.bind_open: Dict[int, int] = {}
@@ -708,6 +1013,18 @@ class Activation:
         self.infer_on: set = set()
         #: consumer -> the inferred nodes run for its pending solve, in order
         self.infer_tried: Dict[int, List[int]] = {}
+        #: state chains (state_chain.py): writers run for a planned step,
+        #: their tie to the reader off and their outputs pinned
+        self.infer_untied: set = set()
+        #: readers whose flow ties are dropped, until they are solved or
+        #: reset: a solve with them in force had no solution (``_untie``)
+        self.flow_untied: set = set()
+        self.plan_out: Dict[int, list] = {}
+        from .state_chain import StateChains
+        self.chains = StateChains(self)
+        #: G4b: buffer inference through shapes (shape_infer.py)
+        from .shape_infer import ShapeInfer
+        self.shape_inf = ShapeInfer(self)
         #: M9b1c: inferred node -> the component instance it runs in, when
         #: the consumer's solve chooses one among several
         self.infer_comp: Dict[int, int] = {}
@@ -727,6 +1044,11 @@ class Activation:
         #: the root's stimulus id, which its nodes' ids start with
         self.stim = ""
         self.by_site: List[Optional[int]] = [None] * n
+        #: the site each started node was entered through (``enter_node``)
+        self.entered_by: List[Optional[int]] = [None] * n
+        #: 1e: node -> the object its buffer input picked (``id``), while
+        #: it holds its values; a node tied to it by ``==`` picks only that
+        self.pick_obj: List[Optional[int]] = [None] * n
         self.fired = [False] * len(table.sites)
         self.entered = [False] * len(table.scopes)
         # -- the claim table (B5, D-B12) --
@@ -779,10 +1101,25 @@ class Activation:
         self.outputs: Dict[int, Dict[int, List[list]]] = {}
         #: parallel scope -> (entered at, per branch: pool id -> footprint)
         self.footprint: Dict[int, Tuple[int, List[Dict[int, int]]]] = {}
+        #: G5: inferred node -> the parallel it runs before (``par_infer``);
+        #: no footprint of that parallel, or of a block in it, applies to it
+        self.hoisted: Dict[int, int] = {}
+        #: G5: the parallel an arrangement is being made before, if any
+        self._hoisting: Optional[int] = None
         #: M9a8c: select branch scope -> its parallel's footprint epoch when chosen
         self.chosen: Dict[int, int] = {}
         #: cone id -> its last solution (B6e)
         self.witness: Dict[int, _Witness] = {}
+        #: object slots written since the last solve (ST_FIELD and the
+        #: other writers): a witness whose value there differs is dropped
+        #: (``_flush``)
+        self.dirty: List[int] = []
+        #: bumped by whatever may bring a constraint into force or make a
+        #: variable free again: entering a block, resetting a node that held
+        #: something, untying (``_fast``)
+        self.epoch = 0
+        #: node -> its last slice and what the walk met (``_slice``)
+        self.slices: Dict[int, tuple] = {}
         #: the constraints in force at the last solve (``explain``)
         self.last_enabled: Tuple[int, ...] = ()
         #: F8.6e: the slots of resource attributes that have a value: every
@@ -802,20 +1139,40 @@ class Activation:
             self.committed[d] = False
             self.started[d] = False
             self.by_site[d] = None
+            self.entered_by[d] = None
+            self.pick_obj[d] = None
         for st in t.subtree_sites[node]:
             self.fired[st] = False
         for sc in t.subtree_scopes[node]:
             self.entered[sc] = False
+        if self.flow_untied:
+            self.flow_untied.difference_update(t.subtree[node])
 
     def enter_node(self, node: int, site: Optional[int]) -> None:
         """A traversal of *node* starts (through *site*; None: the root)."""
+        if self.witness:
+            # resetting what held values may free a variable (``_fast``)
+            t = self.t
+            if any(self.committed[d] or self.started[d] for d in t.subtree[node]) or \
+                    any(self.fired[st] for st in t.subtree_sites[node]):
+                self.epoch += 1
         self._reset_node(node)
         if node == 0:
             self.attr_held.clear()
             self.attr_claimed.clear()
         self.started[node] = True
+        # A `with` on this traversal holds over the subtree from here on
+        # (``_in_force``), also for a compound action never solved itself.
+        self.entered_by[node] = site
         if site is not None:
             self.fired[site] = True
+        if self.witness:
+            # a non-rand value is pinned to its initial value until the node
+            # starts, and to the object's after
+            cid = self.t.cone_of.get(node)
+            if cid is not None:
+                self.dirty.extend(v.slot for _, v in self.t.mine(self.t.cones[cid], node)
+                                  if not v.rand and v.live_from is None)
         if self.plan is not None:
             n = self.t.nodes[node]
             stim = (f"{self.stim}.{n.path}#{self.visits[node]}"
@@ -828,6 +1185,7 @@ class Activation:
         branch's footprint (B5e); *seed* is drawn for it only then (a
         callable returning one)."""
         t = self.t
+        self.epoch += 1
         for st in t.scope_sites[scope]:
             self.fired[st] = False
             self._reset_node(t.sites[st][1])
@@ -875,7 +1233,8 @@ class Activation:
         traversed, with the instances earlier branches reserved excluded --
         one iteration's projection, which is every iteration's, since a site
         in a loop is one node. The instances no probe took are then dealt
-        out at random among the branches that use their pool (M9a7b: also
+        out among the branches that use their pool, one first to each
+        branch holding none of it, the rest at random (M9a7b: also
         to one whose only locker of it is an inferred producer, which is not
         probed: it runs only if picked, and a lock its branch cannot get
         keeps it from being picked). A branch whose probe finds nothing is
@@ -921,9 +1280,15 @@ class Activation:
             if not users:
                 continue
             free = ((1 << t.pools[pid].size) - 1) & ~reserved.get(pid, 0)
+            # A user holding none of the pool gets one first: dealt to a
+            # branch with one already, the instance its optional lockers
+            # need would leave them none (an inferred producer the consumer
+            # cannot do without, say)
+            starved = [u for u in users if not fps[u].get(pid)]
+            rng.shuffle(starved)
             for i in range(t.pools[pid].size):
                 if free >> i & 1:
-                    u = rng.choice(users)
+                    u = starved.pop() if starved else rng.choice(users)
                     fps[u][pid] = fps[u].get(pid, 0) | 1 << i
         self.footprint[scope] = (self.entered_at[scope], fps, reserved)
 
@@ -940,15 +1305,24 @@ class Activation:
             br = par.branches[bi]
             mine = fps[bi]
             for member in br.probes:
-                if self._optional_locker(member, scope):
-                    continue     # M9a7b/M9a8c: run only if picked; reserves nothing
+                cid = t.cone_of[member]
+                if all(self._optional_locker(x, scope) for x in br.lockers
+                       if t.cone_of.get(x) == cid):
+                    # M9a7b/M9a8c: run only if picked; reserves nothing. A
+                    # consumer whose only lockers are its inferred producers
+                    # is not probed either: inference is off in a probe, so
+                    # its solve could fail where its traversal would not
+                    continue
                 vals = self._probe(member, bi, branch_of, fps, reserved, par.shared,
                                    seed + bi, done)
                 if vals is None:
                     return bi, member
                 cone = t.cones[t.cone_of[member]]
                 for x in br.lockers:
-                    if t.cone_of.get(x) != cone.id:
+                    if t.cone_of.get(x) != cone.id or self._optional_locker(x, scope):
+                        # An optional locker's constraints are off in the
+                        # probe, so its values say nothing: it locks from
+                        # the instances dealt out
                         continue
                     inst = self._instance_of(x, vals)
                     for c in t.claims[x]:
@@ -992,8 +1366,7 @@ class Activation:
         for sc, _ in saved:
             self.entered[sc] = True
         try:
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, member, site))
+            enabled = self._enabled(cone, member, site)
         finally:
             for sc, was in saved:
                 self.entered[sc] = was
@@ -1024,8 +1397,16 @@ class Activation:
         for pid, n in need.items():
             if n > t.pools[pid].size - bin(reserved.get(pid, 0)).count("1"):
                 return None
-        vals = self._attempt(member, cone, t.blob(cone, enabled), pins, seed & _MASK64,
-                             write=False)
+        blob = t.blob(cone, enabled)
+        vals = self._attempt(member, cone, blob, pins, seed & _MASK64, write=False)
+        if vals is None and getattr(t.tree.nodes[member], "state_infer", None):
+            # Inference is off in a probe, so a state input pinned to the
+            # current object may fail where the traversal, which plans a
+            # chain to a state that satisfies it, would not. The probe only
+            # chooses locks: try again with the state input free.
+            free = [p for p in pins if not (p[1].node == member and p[1].live_from is not None)]
+            if len(free) < len(pins):
+                vals = self._attempt(member, cone, blob, free, seed & _MASK64, write=False)
         return vals
 
     def _instance_of(self, node: int, vals: Dict[int, int]) -> int:
@@ -1054,11 +1435,17 @@ class Activation:
             return 0
         mask = 0
         chain = t.site_chain[site]
+        before = self.hoisted.get(node, self._hoisting)
+        start = chain.index(before) + 1 if before in chain else 0
         for i, sc in enumerate(chain):
+            if i < start:
+                # G5: *node* runs before parallel *before*: no footprint
+                # of it or of a block inside it holds yet
+                continue
             fp = self.footprint.get(sc)
             if fp is None or fp[0] != self.entered_at[sc] or pid not in t.par[sc].shared:
                 continue
-            below = chain[i - 1] if i else ("site", site)
+            below = chain[i - 1] if i else ("site", t.site_home[site])
             bi = next((j for j, br in enumerate(t.par[sc].branches) if br.key == below), None)
             if bi is not None:
                 full = (1 << t.pools[pid].size) - 1
@@ -1224,12 +1611,15 @@ class Activation:
             u[1] += 1
         if u[0] or not u[1]:
             return
-        objs = self.outputs.get(pid, {}).get(obj[1], [])
+        by = self.outputs.get(pid, {})
+        objs = by.get(obj[1], [])
         if obj[2] < len(objs) and objs[obj[2]] is obj:
             last = objs.pop()
             if last is not obj:
                 objs[obj[2]] = last
                 last[2] = obj[2]
+            if not objs:
+                del by[obj[1]]
         del self.obj_users[id(obj)]
         for sp, h in self.obj_allocs.pop(id(obj), ()):
             self._addr_drop(sp, h, node)
@@ -1251,8 +1641,8 @@ class Activation:
                 state = self._state_slot = {s: p.id for p in t.pools
                                             if p.kind == "state" for s in p.slots}
             written = {pid for pid, _ in refs}
-            for v in t.cones[ci].vars:
-                pid = state.get(v.live_from) if v.node == node else None
+            for _, v in t.mine(t.cones[ci], node):
+                pid = state.get(v.live_from)
                 if pid is not None and pid not in written:
                     written.add(pid)
                     refs.append((pid, False))
@@ -1305,6 +1695,8 @@ class Activation:
                 vals, rec = prior
             for v, d in zip(vals, dst):
                 self.obj.set_field(d, v)
+                self.dirty.append(d)
+            self.state_by[pid] = node
             if rec is not None:
                 self.state_cur[pid] = rec
 
@@ -1351,8 +1743,8 @@ class Activation:
                 state = self._state_slot = {s: p.id for p in t.pools
                                             if p.kind == "state" for s in p.slots}
             seen = set()
-            for v in t.cones[ci].vars:
-                pid = state.get(v.live_from) if v.node == node else None
+            for _, v in t.mine(t.cones[ci], node):
+                pid = state.get(v.live_from)
                 if pid is None or pid in seen:
                     continue
                 seen.add(pid)
@@ -1448,6 +1840,7 @@ class Activation:
                 if ad is not None:
                     # where make_handle_from_claim finds it (F7.4b)
                     self.obj.set_field(ad, addr)
+                    self.dirty.append(ad)
             else:
                 addr = g(a)
             h = [node, self.by_site[node], addr, g(sz),
@@ -1527,7 +1920,13 @@ class Activation:
         return out
 
     def commit(self, node: int, site: Optional[int]) -> None:
+        if self.witness:
+            cid = self.t.cone_of.get(node)
+            w = self.witness.get(cid)
+            if w is not None and node not in w.taken:
+                del self.witness[cid]          # its values are not the witness's
         self.committed[node] = True
+        self.flow_untied.discard(node)
         self.by_site[node] = site
         if self.plan is not None and self.occ[node] is not None:
             self.plan.occurrences[self.occ[node]]["fields"] = {
@@ -1554,23 +1953,75 @@ class Activation:
         return (node == 0 or self.committed[node] or self.started[node]
                 or self._pending_site(node) is not None)
 
-    def _in_force(self, c: SC.ScScopeConstraint, cur: int, cur_site) -> bool:
-        inf = self.t.inferred
-        if inf and any(inf.get(n, -1) not in self.infer_on
-                       for n in (c.owner, *c.nodes) if n in inf):
+    def _enabled(self, cone: _Cone, cur: int, cur_site) -> Tuple[int, ...]:
+        """The constraints of *cone* in force when *cur* is solved at
+        *cur_site*: ``_in_force`` of each, asking each node's liveness once."""
+        live: Dict[int, bool] = {}
+        on, untied = self.infer_on, self.infer_untied
+        lookahead = self.t.tree.lookahead and not faults.on("no-lookahead")
+        out = []
+        # ``_gate_on``, inline: this runs per constraint per solve
+        for i, c, is_infer, infs, own in self.t.gates(cone):
+            if is_infer and c.owner in untied:
+                continue
+            if infs and not infs <= on:
+                continue
+            if own and lookahead:
+                x = live.get(c.owner)
+                if x is None:
+                    x = live[c.owner] = self.node_live(c.owner)
+                if x:
+                    out.append(i)
+            elif self._in_force(c, cur, cur_site, live):
+                out.append(i)
+        return tuple(out)
+
+    def _gate_on(self, g, cur: int, cur_site, live: Dict[int, bool],
+                 lookahead: bool) -> bool:
+        """Whether the constraint of gate *g* (``ActivationTable.gates``) is
+        in force when *cur* is solved at *cur_site*. *live*: node liveness
+        already asked during this solve."""
+        _, c, is_infer, infs, own = g
+        if is_infer and c.owner in self.infer_untied:
+            return False                       # a planned step (state_chain.py)
+        if infs and not infs <= self.infer_on:
             return False                       # an inferred node not run (M9a3)
-        if not all(self.node_live(n) for n in c.nodes):
-            return False                       # vacuously satisfied (13.4.8)
+        if own and lookahead:
+            # a constraint of one node's type: in force while it is live
+            x = live.get(c.owner)
+            if x is None:
+                x = live[c.owner] = self.node_live(c.owner)
+            return x
+        return self._in_force(c, cur, cur_site, live)
+
+    def _in_force(self, c: SC.ScScopeConstraint, cur: int, cur_site,
+                  live: Dict[int, bool]) -> bool:
+        """The rest of ``_enabled``'s test of *c*, past inference. *live*:
+        node liveness already asked during this solve."""
+        for n in c.nodes:
+            x = live.get(n)
+            if x is None:
+                x = live[n] = self.node_live(n)
+            if not x:
+                return False                   # vacuously satisfied (13.4.8)
         if (not self.t.tree.lookahead or faults.on("no-lookahead")) and not all(
                 n == cur or self.committed[n] for n in c.nodes):
             return False                       # calibration: no lookahead
         K = SC.ScopeConstraintKind
         if c.kind in (K.TYPE, K.COMP):
-            return self.node_live(c.owner)
+            x = live.get(c.owner)
+            if x is None:
+                x = live[c.owner] = self.node_live(c.owner)
+            return x
         if c.kind == K.ACTIVITY:
             return self.scope_live(c.scope)
         if c.kind == K.INFER:
             return True                        # its node runs (checked above)
+        if c.kind == K.FLOW:
+            # a flow tie: until its reader is solved, which reads the object
+            # itself (and may infer a producer of its own)
+            r = c.owner
+            return r != cur and not self.committed[r] and r not in self.flow_untied
         # WITH: at its traversal, before it (lookahead), and after it while
         # the values it chose stand.
         _, target, scope = self.t.sites[c.site]
@@ -1579,10 +2030,22 @@ class Activation:
         if c.site == cur_site:
             return True
         if self.committed[target] or self.started[target]:
-            return self.by_site[target] == c.site and target != cur
+            via = self.by_site[target]
+            if via is None:
+                via = self.entered_by[target]
+            return via == c.site and target != cur
         return self._pending_site(target) == c.site
 
     # -- the solve -------------------------------------------------------------
+
+    def refuse_problems(self) -> None:
+        """Raise if no schedule of this entry can run (lowering's
+        FlowChecks, M8a6; a stream reference of the root, 4p)."""
+        probs = getattr(self.t.tree, "flow_problems", None)
+        if probs:
+            from zuspec.ir.core.xf.validate import UnsupportedConstructError
+            raise ScopeUnsatError(str(UnsupportedConstructError(
+                probs[0].message, loc=probs[0].loc)))
 
     def solve(self, node: int, site: Optional[int], seed: int, frame=None) -> Optional[int]:
         """Choose *node*'s values in its cone, with lookahead, and commit them.
@@ -1590,49 +2053,83 @@ class Activation:
         frame running the loop, above it. Returns an inferred node to run
         before *node* is solved again (M9a3), nothing committed; else None."""
         t = self.t
-        probs = getattr(t.tree, "flow_problems", None)
-        if probs:
-            # no schedule of this entry can run (lowering's FlowChecks, M8a6)
-            from zuspec.ir.core.xf.validate import UnsupportedConstructError
-            raise ScopeUnsatError(str(UnsupportedConstructError(
-                probs[0].message, loc=probs[0].loc)))
+        self.refuse_problems()
         cone = t.cones[t.cone_of[node]]
-        enabled = tuple(i for i, c in enumerate(cone.constraints)
-                        if self._in_force(c, node, site))
         self.by_site[node] = site
+        planned = self.chains.pins_for(node) if self.plan_out else None
+        shaped = (self.shape_inf.pins_for(node, cone)
+                  if node in self.shape_inf.pins else None)
+        if shaped is not None:
+            planned = (planned or []) + shaped
+        if node in self.shape_inf.partner_of:
+            # G4c: its stream partners start with it, once it is solved
+            self.partners[node] = self.shape_inf.partner_of.pop(node)
+        picks = t.nodes_picks[node]
+        if self.dirty:
+            self._flush()
+        if (shaped is None and not picks and not self.bounds and not t.addr_claims[node]
+                and t.sliceable(cone)
+                and node not in self.shape_inf.streams
+                and ((not planned and self._fast(node, site, cone, frame))
+                     or self._solve_slice(node, site, cone, seed, frame, planned))):
+            self._solved(node, site, frame)
+            return None
+        # The whole cone: a node the slice does not serve, or whose slice has
+        # no solution (nor has the cone, then: the error and inference below
+        # work on it)
+        enabled = self._enabled(cone, node, site)
         self.last_enabled = enabled
         pins = []
-        for i, v in enumerate(cone.vars):
+        for i, v in t.pinnable(cone, node):
             pin = self._pin(v, node, frame)
             if pin is not None:
                 pins.append((i, v, pin))
-        picks = t.nodes_picks[node]
+        if planned:
+            fixed = {i for i, _ in planned}
+            pins = [x for x in pins if x[0] not in fixed]
+            pins += [(i, cone.vars[i], val) for i, val in planned]
         # Address claims still live elsewhere (F7.3d): kept apart by an added
         # blob, which also rules out reusing the last solution
         apart = self._apart(node) if t.addr_claims[node] else ()
         blob = t.blob(cone, enabled)
         if apart:
             blob = blob + (t.apart_blob(cone, apart),)
-        if getattr(t.tree.nodes[node], "stream_infer", None):
+        if node in self.shape_inf.streams:
+            # G4c: a stream nothing in the activity partners, partnered
+            # through shapes: the partner's producers run first, then this
+            # node solves with its stream's leaves pinned and starts it
+            field = self.shape_inf.streams[node][0]
             if self._in_atomic(node, site):
                 raise ScopeUnsatError(
                     "stream of traversal %r (%s) has no partner in its atomic "
                     "block, and none is inferred inside one (11.3.7)" % (
                         t.nodes[node].path or "<root>", t.nodes[node].type_qname))
-            self.partners[node] = self._stream_pick(node, site, seed, frame, cone, pins)
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, node, site))
-            self.last_enabled = enabled
-            blob = t.blob(cone, enabled)
-            if apart:
-                blob = blob + (t.apart_blob(cone, apart),)
+            got = self.shape_inf.stream_step(node, site, seed, frame, cone, pins)
+            if isinstance(got, int):
+                return got
+            if got is None:
+                raise ScopeUnsatError(
+                    "stream %r of traversal %r (%s) has no partner in the activity, "
+                    "and %s" % (field, t.nodes[node].path or "<root>",
+                                t.nodes[node].type_qname, self.shape_inf.why(node)))
+            vals, self.partners[node] = got
+            pins = [x for x in pins if x[1].slot not in vals or x[1].node != node]
+            pins += [(i, v, vals[v.slot]) for i, v in enumerate(cone.vars)
+                     if v.node == node and v.slot in vals]
         if not picks and not apart and t.reuse and \
                 self._reuse(node, cone, enabled, pins):
             pass
         elif not picks:
             if not self._attempt(node, cone, blob, pins, seed, enabled=enabled):
+                if self._untie(cone, enabled):
+                    return self.solve(node, site, seed, frame)
                 si = [x for _, by in getattr(t.tree.nodes[node], "state_infer", ()) for x in by]
-                p = self._infer_next(node, site, si, seed, frame, cone, pins) if si else None
+                p = None
+                if si and planned is None:
+                    p = self.chains.next_writer(node, site, si, seed, frame, cone, pins,
+                                                enabled)
+                    if p is FALLBACK_CHAIN:
+                        p = self._infer_next(node, site, si, seed, frame, cone, pins)
                 if p is not None:
                     return p                 # a state writer first (M9a5)
                 self._unsat(node, cone, enabled, pins)
@@ -1641,53 +2138,108 @@ class Activation:
             # objects, tried in a seeded order (D-B5); the first the cone
             # accepts is picked.
             pk = picks[0]
+            if self.shape_inf.pending(node):
+                # G4b: the rest of its arrangement runs first
+                if not self._in_atomic(node, site):
+                    return self.shape_inf.next(node, site, seed, frame, cone, pins)
+                self.shape_inf.drop(node)
             var_of = {v.slot: i for i, v in enumerate(cone.vars) if v.node == node}
             tried = 0
-            for pid, obj in self._candidates(pk, seed):
+            same = {self.pick_obj[x] for x in self._same_obj(node)} - {None}
+            for combo in self._combos(picks, seed, same):
                 tried += 1
-                extra = [(var_of[pk.sel_slot], cone.vars[var_of[pk.sel_slot]], pid)]
-                extra += [(var_of[s], cone.vars[var_of[s]], val)
-                          for s, val in zip(pk.slots, obj[0]) if s in var_of]
+                extra = []
+                for q, pid, obj in combo:
+                    extra.append((var_of[q.sel_slot], cone.vars[var_of[q.sel_slot]], pid))
+                    extra += [(var_of[s], cone.vars[var_of[s]], val)
+                              for s, val in zip(q.slots, obj[0]) if s in var_of]
                 if self._attempt(node, cone, blob, pins + extra, seed,
                                  enabled=enabled):
-                    # every leaf is the object's, also those no constraint
-                    # reads (a handle its producer's exec set; bug 29)
-                    for s, val in zip(pk.slots, obj[0]):
-                        self.obj.set_field(s, val)
-                    self._picked(pid, obj)
-                    if id(obj) in self.obj_users:
-                        # bug 29: it holds the object's allocations while it runs
-                        self.obj_users[id(obj)][0] += 1
-                        self.node_objs.setdefault(node, []).append((pk.ref, pid, obj))
-                    if len(obj) > 3 and self.occ[node] is not None:
-                        self.plan.consume(obj[3], self.occ[node])
+                    consumed = set()
+                    for q, pid, obj in combo:
+                        # every leaf is the object's, also those no constraint
+                        # reads (a handle its producer's exec set; bug 29)
+                        for s, val in zip(q.slots, obj[0]):
+                            self.obj.set_field(s, val)
+                            self.dirty.append(s)
+                        self._picked(pid, obj)
+                        if id(obj) in self.obj_users:
+                            # bug 29: it holds the object's allocations while it runs
+                            self.obj_users[id(obj)][0] += 1
+                            self.node_objs.setdefault(node, []).append((q.ref, pid, obj))
+                        if len(obj) > 3 and self.occ[node] is not None \
+                                and id(obj) not in consumed:
+                            self.plan.consume(obj[3], self.occ[node])
+                        consumed.add(id(obj))
+                    self.pick_obj[node] = id(combo[0][2])
                     break
             else:
-                p = self._infer_next(node, site, pk.infer_nodes, seed, frame, cone, pins)
+                if self._untie(cone, enabled):
+                    return self.solve(node, site, seed, frame)
+                # 4k2b2a: of several inputs, the first with nothing to pick
+                # (else the first an action can be inferred for) is blamed
+                pk = next((q for q in picks
+                           if next(self._candidates(q, seed), None) is None), None)
+                if pk is None:
+                    # 4k2b2b: fewer objects than inputs: the first input
+                    # without one of its own is fed next
+                    objs = {id(o) for q in picks for _, o in self._candidates(q, seed)}
+                    pk = picks[min(len(objs), len(picks) - 1)]
+                    if not pk.infer_nodes:
+                        pk = next((q for q in picks if q.infer_nodes), pk)
+                p = None if same else self._infer_next(node, site, pk.infer_nodes, seed,
+                                                       frame, cone, pins, pk=pk)
                 if p is not None:
                     return p
                 n = t.nodes[node]
                 pools = ", ".join(sorted({"%s@%d" % (t.pools[p].name, t.pools[p].inst)
                                           for _, p in pk.pools}))
-                inferred = self.infer_tried.get(node, [])
-                raise ScopeUnsatError(
+                shaped = self.shape_inf.why(node)
+                msg = (
                     "no object output to %s so far satisfies buffer input %r of "
                     "traversal %r (%s) (%d tried), and %s" % (
                         pools, pk.ref, n.path or "<root>", n.type_qname, tried,
-                        ("no inferred producer made one that does (tried %s)"
-                         % ", ".join("%s (%s)" % (t.nodes[q].path, t.nodes[q].type_qname)
-                                     for q in inferred)) if inferred
-                        else "no action is inferred inside an atomic block (11.3.7)"
+                        "no action is inferred inside an atomic block (11.3.7)"
                         if self._in_atomic(node, site)
+                        else shaped if shaped is not None
                         else "no action can be inferred to produce one"))
+                if tried:
+                    msg += self._pick_cut_hint(node, pk)
+                e = ScopeUnsatError(msg)
+                e.core = []
+                raise e
+        self._solved(node, site, frame)
+
+    def _untie(self, cone, enabled) -> bool:
+        """A solve with flow ties in force had no solution: drop them until
+        their readers are solved, and say whether there were any. The
+        solve is then made again as it was before the ties (pssc
+        cut-points step 6): the producer chooses without lookahead to that
+        reader, which may then infer a producer of its own."""
+        K = SC.ScopeConstraintKind
+        readers = {cone.constraints[i].owner for i in enabled
+                   if cone.constraints[i].kind == K.FLOW}
+        if not readers:
+            return False
+        self.flow_untied |= readers
+        self.epoch += 1
+        return True
+
+    def _solved(self, node: int, site: Optional[int], frame) -> None:
+        """What follows *node*'s values being chosen: it is committed, and
+        what its solve chose takes effect (initial states, claims)."""
+        t = self.t
         for q in self.infer_tried.pop(node, ()):
             self.infer_on.discard(q)
+        self.chains.done(node)
+        self.shape_inf.done(node)
         self.commit(node, site)
         if node == 0:
             # The root's solve chose each state pool's initial object.
             for p in t.pools:
                 for src, dst in zip(p.init_slots, p.slots):
                     self.obj.set_field(dst, self.obj.get_field(src))
+                    self.dirty.append(dst)
         if t.claims[node]:
             comp = (self.obj.get_field(t.nodes[node].comp_slot)
                     if t.nodes[node].comp_slot is not None
@@ -1710,7 +2262,9 @@ class Activation:
                  if isinstance(cone.constraints[i].constraint, C.ConstraintSoft)]
         dropped = []
         if softs and w is not None:
-            vals = {i: _domain_value(w.values[i], v) for i, v in enumerate(cone.vars)}
+            part = type(w.values) is dict
+            vals = {i: _domain_value(w.values[i], v) for i, v in enumerate(cone.vars)
+                    if not part or i in w.values}
             src = t._problem(cone, tuple(softs))
             gone = {id(c) for c in dropped_softs(src, vals)}
             dropped = [soft_detail(c, t.con_text(cone, i))
@@ -1765,37 +2319,287 @@ class Activation:
             return t.init_values.get(v.slot, 0)
         return None
 
+    def _slice(self, node: int, site, cone, frame, planned):
+        """The slice of *cone* a solve of *node* needs (K1): *node*'s
+        variables, then every constraint in force that reads a variable in
+        the slice, and its variables, through FREE variables only. A pinned
+        variable (a committed value, a non-rand one, the current state) is
+        an input there and no path past it: what lies beyond it cannot
+        change what *node* may take. A node the slice reaches brings its
+        other variables too, so that the solution (the witness) can serve
+        its own solve later (``_reuse``); their pinned ones lead no
+        further. Returns ``(constraints, variables,
+        pins, free)``: cone indices, ascending, and the pins as ``solve``
+        makes them. Each pin and each constraint's being in force is asked
+        only for what the slice reaches, so a solve costs its slice, not
+        its cone."""
+        t = self.t
+        gates = t.gates(cone)
+        never = t.own_free(cone, node)
+        fixed = dict(planned) if planned else {}
+        cv = cone.vars
+        live: Dict[int, bool] = {}
+        lookahead = t.tree.lookahead and not faults.on("no-lookahead")
+        on = self._gate_on
+        # The walk depends only on whether each constraint it met was in
+        # force and each variable it met was pinned. If they still are, it
+        # is the node's last slice, with the pins' values read again.
+        memo = self.slices.get(node)
+        if memo is not None and memo[0] == (site, cone.id):
+            _, met_c, met_v, out = memo
+            for i, was in met_c:
+                if on(gates[i], node, site, live, lookahead) != was:
+                    break
+            else:
+                pins = []
+                for k, was in met_v:
+                    if k in fixed:
+                        val = fixed[k]
+                    elif k in never:
+                        val = None
+                    else:
+                        val = self._pin(cv[k], node, frame)
+                    if (val is not None) != was:
+                        break
+                    if val is not None:
+                        pins.append((k, cv[k], val))
+                else:
+                    return out[0], out[1], pins, out[2]
+            live.clear()
+        by_var, no_var = t.var_cons(cone)
+        con_vars = t.con_vars(cone)
+        pinned: Dict[int, int] = {}
+        free = set()
+        seen = set()
+        cons = []
+
+        def reach(k) -> bool:
+            # classify variable k on first sight; True if it is free
+            if k in fixed:
+                pinned[k] = fixed[k]
+                return False
+            if k not in never:
+                val = self._pin(cv[k], node, frame)
+                if val is not None:
+                    pinned[k] = val
+                    return False
+            free.add(k)
+            return True
+
+        todo = []
+        for k, _ in t.mine(cone, node):
+            reach(k)
+            todo.append(k)             # its own: past a pin of its own too
+        took = {node}
+        for i in no_var:
+            if on(gates[i], node, site, live, lookahead):
+                cons.append(i)
+            seen.add(i)
+        while todo:
+            k = todo.pop()
+            for i in by_var[k]:
+                if i in seen:
+                    continue
+                seen.add(i)
+                if not on(gates[i], node, site, live, lookahead):
+                    continue
+                cons.append(i)
+                for k2 in con_vars[i]:
+                    if k2 not in free and k2 not in pinned and reach(k2):
+                        todo.append(k2)
+                        m = cv[k2].node
+                        if m not in took:
+                            took.add(m)
+                            for k3, _ in t.mine(cone, m):
+                                if k3 not in free and k3 not in pinned and reach(k3):
+                                    todo.append(k3)
+        cons.sort()
+        vs = tuple(sorted(free.union(pinned)))
+        cons = tuple(cons)
+        free = frozenset(free)
+        if len(seen) + len(vs) <= MEMO_SLICE:
+            in_cons = set(cons)
+            self.slices[node] = ((site, cone.id), [(i, i in in_cons) for i in seen],
+                                 [(k, k in pinned) for k in vs], (cons, vs, free))
+        else:
+            self.slices.pop(node, None)
+        return cons, vs, [(k, cv[k], pinned[k]) for k in vs if k in pinned], free
+
+    def _solve_slice(self, node: int, site, cone, seed: int, frame, planned) -> bool:
+        """Choose *node*'s values in its slice (``_slice``), from the cone's
+        witness if that serves, else by a solve of the slice alone. False
+        if the slice has no solution: the cone has none either."""
+        from dv_solve.ctx import SOLVE_OK, SOLVE_TIMEOUT, CompileUnsatError
+        t = self.t
+        cons, vs, pins, free = self._slice(node, site, cone, frame, planned)
+        self.last_enabled = cons
+        if t.reuse and self._reuse(node, cone, cons, pins):
+            return True
+        blob = t.slice_blob(cone, cons, vs)
+        at = {k: j for j, k in enumerate(vs)}
+        try:
+            with self.cache.session((blob,)) as ctx:
+                for k, v, val in pins:
+                    if not ctx.pin(at[k], _domain_value(val, v)):
+                        return False
+                rc = self.cache.solve(ctx, seed & _MASK64)
+                if rc == SOLVE_TIMEOUT:
+                    n = t.nodes[node]
+                    raise SolveBudgetError(
+                        "choosing values for traversal %r (%s): %s"
+                        % (n.path or "<root>", n.type_qname,
+                           self.cache.budget_message()))
+                if rc != SOLVE_OK:
+                    return False
+                vals = dict(zip(vs, t.slice_values(ctx, len(vs))))
+        except CompileUnsatError:
+            return False
+        self._keep_attrs(cone, vals)
+        self._write_back(cone, node, vals)
+        self.witness[cone.id] = _Witness(frozenset(cons), vals, frozenset(free), {node},
+                                         self.epoch, self._env())
+        return True
+
+    def _env(self) -> tuple:
+        """What else decides which constraints are in force: the inferred
+        nodes running, the planned steps, the untied flow ties."""
+        return (frozenset(self.infer_on), frozenset(self.infer_untied),
+                frozenset(self.flow_untied))
+
+    def _flush(self) -> None:
+        """Drop each witness that holds, at a slot written since the last
+        solve, another value than the object now does."""
+        if self.witness:
+            sv, get, wit = self.t.slot_vars(), self.obj.get_field, self.witness
+            committed, started = self.committed, self.started
+            for s in set(self.dirty):
+                for cid, i, v in sv.get(s, ()):
+                    w = wit.get(cid)
+                    if w is None:
+                        continue
+                    # only where ``_pin`` reads the slot: a committed value,
+                    # or a started node's non-rand one (not a state input
+                    # before its node commits, which reads its pool)
+                    if not (committed[v.node] or (started[v.node] and not v.rand
+                                                  and v.live_from is None)):
+                        continue
+                    x = w.values.get(i) if type(w.values) is dict else w.values[i]
+                    if x is not None and (x - _domain_value(get(s), v)) & _MASK64:
+                        del wit[cid]
+        self.dirty.clear()
+
+    def _fast(self, node: int, site, cone, frame) -> bool:
+        """Take *node*'s values from its cone's witness without the slice
+        walk (step 6c), when ``_solve_slice`` would surely take them too.
+
+        It would when, since the witness's solve, no constraint has come
+        into force and no variable has become free again (the epoch and
+        ``_env`` stand), and every value it pinned or chose that is pinned
+        now still holds (``_flush``; a node committed otherwise dropped
+        it). The in-force constraints and free variables are then subsets
+        of the witness's, so *node*'s slice is a part of the witness's,
+        pinned to the witness's values. What is left to ask is *node*'s own
+        variables -- its state input, a loop index -- and what is pinned
+        outside the object."""
+        t = self.t
+        w = self.witness.get(cone.id)
+        if (w is None or w.epoch != self.epoch or node in w.taken or not t.fast
+                or not t.fast_ok(cone) or not t.reuse
+                or not t.tree.lookahead or faults.on("no-lookahead")
+                or w.env != self._env()):
+            return False
+        vals = w.values
+        part = type(vals) is dict
+        never = t.own_free(cone, node)
+        for i, v in t.mine(cone, node):
+            val = None if i in never else self._pin(v, node, frame)
+            if val is None:
+                if i not in w.free:
+                    return False             # pinned there: not chosen for it
+            else:
+                x = vals.get(i) if part else vals[i]
+                if x is None or (x - _domain_value(val, v)) & _MASK64:
+                    return False
+        for i, v in t.recheck(cone):
+            x = vals.get(i) if part else vals[i]
+            if x is None or v.node == node:
+                continue
+            val = self._pin(v, node, frame)
+            if val is not None and (x - _domain_value(val, v)) & _MASK64:
+                return False
+        if t.check_fast:
+            self._check_fast(node, site, cone, frame, w)
+        self._write_back(cone, node, vals)
+        w.taken.add(node)
+        self.cache.reused += 1
+        if w.order is None:
+            w.order = tuple(sorted(w.enabled))
+        self.last_enabled = w.order
+        return True
+
+    def _check_fast(self, node, site, cone, frame, w) -> None:
+        """Test only (``check_fast``): the slice walk agrees that *w*
+        serves *node*."""
+        cons, vs, pins, free = self._slice(node, site, cone, frame, None)
+        vals = w.values
+        part = type(vals) is dict
+        bad = None
+        if not w.enabled.issuperset(cons):
+            bad = "constraints %s not in the witness's" % sorted(set(cons) - w.enabled)
+        for i, v, val in pins:
+            x = vals.get(i) if part else vals[i]
+            if x is None or (x - _domain_value(val, v)) & _MASK64:
+                bad = bad or "variable %s pinned to %d, witness %r" % (v.name, val, x)
+        for i, _ in self.t.mine(cone, node):
+            if i not in {k for k, _, _ in pins} and i not in w.free:
+                bad = bad or "own variable %d not chosen by the witness" % i
+        if bad:
+            raise AssertionError("fast reuse of traversal %r: %s"
+                                 % (self.t.nodes[node].path, bad))
+
     def _keep_attrs(self, cone, vals) -> None:
         """Write and hold the values a solve chose for the resource
-        attributes of *cone* that no value holds yet (F8.6e)."""
-        for i, v in enumerate(cone.vars):
-            if v.attr_pool is not None and v.slot not in self.attr_held:
-                self.obj.set_field(v.slot, vals[i] & _MASK64)
-                self.attr_held.add(v.slot)
+        attributes of *cone* that no value holds yet (F8.6e). *vals*: every
+        variable's, or a slice's by cone index."""
+        part = type(vals) is dict
+        for i, slot in self.t.attrs(cone):
+            if part and i not in vals:
+                continue                     # not in the slice: not chosen
+            if slot not in self.attr_held:
+                self.obj.set_field(slot, vals[i] & _MASK64)
+                self.attr_held.add(slot)
+
+    def _write_back(self, cone, node, vals) -> None:
+        """Write *node*'s values from the solution *vals* of *cone*."""
+        set_field, solved = self.obj.set_field, self.solved
+        for i, slot, name in self.t.writes(cone, node):
+            x = vals[i] & _MASK64
+            set_field(slot, x)
+            if name is not None:
+                solved[name] = x
 
     def _reuse(self, node, cone, enabled, pins) -> bool:
         """Take *node*'s values from its cone's last solution, if that is a
-        solution of this solve and chose them (see the module doc)."""
+        solution of this solve and chose them (see the module doc).
+        *enabled*: the constraints of this solve, the cone's in force or a
+        slice's. A witness of a slice holds the values of its variables
+        only, which are all those its constraints read."""
         w = self.witness.get(cone.id)
         if w is None or node in w.taken or not w.enabled.issuperset(enabled):
             return False
         vals = w.values
+        part = type(vals) is dict
         pinned = set()
         for i, v, val in pins:
-            if (vals[i] - _domain_value(val, v)) & _MASK64:
+            x = vals.get(i) if part else vals[i]
+            if x is None or (x - _domain_value(val, v)) & _MASK64:
                 return False
             pinned.add(i)
-        mine = [(i, v) for i, v in enumerate(cone.vars) if v.node == node]
-        if any(i not in w.free for i, _ in mine if i not in pinned):
+        if any(i not in w.free for i, _ in self.t.mine(cone, node) if i not in pinned):
             return False
         # What a solve would write: a state input's pinned value too.
         self._keep_attrs(cone, vals)
-        for i, v in mine:
-            if (v.rand or v.live_from is not None) and v.busy_pool is None \
-                    and v.attr_pool is None:
-                self.obj.set_field(v.slot, vals[i] & _MASK64)
-                if v.rand:
-                    self.solved[v.name] = vals[i] & _MASK64
+        self._write_back(cone, node, vals)
         w.taken.add(node)
         self.cache.reused += 1
         return True
@@ -1834,18 +2638,12 @@ class Activation:
                             for i, v in enumerate(cone.vars)}
                 vals = self.t.values(ctx, cone)
                 self._keep_attrs(cone, vals)
-                for i, v in enumerate(cone.vars):
-                    if v.node == node and (v.rand or v.live_from is not None) \
-                            and v.busy_pool is None and v.attr_pool is None:
-                        self.obj.set_field(v.slot, vals[i] & _MASK64)
-                        if v.rand:
-                            self.solved[v.name] = vals[i] & _MASK64
+                self._write_back(cone, node, vals)
                 if enabled is not None:
-                    pinned = {i for i, _, _ in pins}
                     self.witness[cone.id] = _Witness(
                         frozenset(enabled), vals,
-                        frozenset(i for i in range(len(vals)) if i not in pinned),
-                        {node})
+                        frozenset(range(len(vals))).difference(i for i, _, _ in pins),
+                        {node}, self.epoch, self._env())
         except CompileUnsatError:
             return False if write else None
         return True
@@ -1896,15 +2694,48 @@ class Activation:
                     self.heap.obj(lh).data[:] = [x & _MASK64 for x in elems[aid]]
             aid += 1
         self._keep_attrs(cone, vals)
-        for i, v in enumerate(cone.vars):
-            if v.node == node and not v.array and (v.rand or v.live_from is not None) \
-                    and v.busy_pool is None and v.attr_pool is None:
-                self.obj.set_field(v.slot, vals[i] & _MASK64)
-                if v.rand:
-                    self.solved[v.name] = vals[i] & _MASK64
+        self._write_back(cone, node, vals)
         # No witness: a list's elements may change while its handle, the
         # pin a reuse compares, does not.
         return True
+
+    #: 4k2b2a: object combinations a node with several buffer inputs tries
+    PICK_COMBOS = 256
+
+    def _combos(self, picks, seed, same=()):
+        """The object for each of *picks* (a node's buffer inputs), as tuples
+        of ``(pick, pool, object)`` in the order they are tried: one input's
+        candidates (``_candidates``) as they are; for several (4k2b2a), each
+        input a different object first, then those that share one (a buffer
+        object may be read many times), at most ``PICK_COMBOS`` in all.
+        *same* (1e ties) holds the first input to those objects."""
+        if len(picks) == 1:
+            for pid, obj in self._candidates(picks[0], seed):
+                if not same or id(obj) in same:
+                    yield ((picks[0], pid, obj),)
+            return
+
+        def rec(i, used, distinct):
+            if i == len(picks):
+                yield ()
+                return
+            for pid, obj in self._candidates(picks[i], seed + i):
+                if i == 0 and same and id(obj) not in same:
+                    continue
+                if distinct and id(obj) in used:
+                    continue
+                for rest in rec(i + 1, used | {id(obj)}, distinct):
+                    yield ((picks[i], pid, obj),) + rest
+
+        n = 0
+        for distinct in (True, False):
+            for combo in rec(0, frozenset(), distinct):
+                if not distinct and len({id(o) for _, _, o in combo}) == len(combo):
+                    continue                 # tried in the first pass
+                if n >= self.PICK_COMBOS:
+                    return
+                n += 1
+                yield combo
 
     def _candidates(self, pk, seed):
         """The objects buffer input *pk* may pick: ``(pool, [values,
@@ -1963,20 +2794,132 @@ class Activation:
                 return p
         return None
 
-    def _unfed(self, scope: int, seed: int, comp, all_picks: bool = False):
+    def par_infer(self, scope: int, seed: int, comp) -> Optional[int]:
+        """G5: entry to parallel *scope*. An action inferred for a
+        traversal in one of its branches may run anywhere before that
+        traversal (LRM 3.1 p. 57, Figure 1), so before the parallel too:
+        the producers of a traversal whose arrangement cannot be made in
+        its branch (each of its candidates locks an instance the branch's
+        footprint leaves it none of, say) are arranged with the parallel's
+        footprints set aside, and run now, one by one, the block entered
+        again after each (as ``atomic_infer`` does). A traversal whose
+        arrangement can be made in its branch keeps it there, as before.
+        Only a traversal whose inferred candidates lock a pool the
+        branches share is asked. (*comp*: the entering frame's component
+        instance.)"""
+        t = self.t
+        par = t.par.get(scope)
+        if faults.on("par-hoist"):
+            return None
+        for x in [x for x, sc in self.hoisted.items() if sc == scope]:
+            del self.hoisted[x]
+        tied = self._same_obj_cands(scope)
+        only = (self._hoist_cands(scope) if par is not None else frozenset()) | tied
+        if not only:
+            return None
+        si = self.shape_inf
+        for need in self._unfed(scope, seed, comp, par=only):
+            c, st, infer_nodes, _, at, cone, pins = need
+            if c in tied:
+                # 1e: inputs tied by `==` are one object: its producers run
+                # before the parallel, so every branch finds it (Ex 191)
+                p = self._infer_next(*need, pre=True)
+            elif not si.pending(c):
+                snap, comps = si.snapshot(), dict(self.infer_comp)
+                if si._arrange(c, st, seed, cone, pins, comp=at.comp) is not None:
+                    si.restore(snap)
+                    self.infer_comp.clear()
+                    self.infer_comp.update(comps)
+                    continue                 # it can be made in its branch
+                si.restore(snap)
+                self.infer_comp.clear()
+                self.infer_comp.update(comps)
+                self._hoisting = scope
+                try:
+                    p = self._infer_next(*need, pre=True)
+                finally:
+                    self._hoisting = None
+                if p is None:
+                    # nothing before the parallel either: its own solve
+                    # arranges (and says why it cannot) as before
+                    si.restore(snap)
+                    self.infer_comp.clear()
+                    self.infer_comp.update(comps)
+                    continue
+            else:
+                p = self._infer_next(*need, pre=True)
+            if p is not None:
+                self.hoisted[p] = scope
+                return p
+        return None
+
+    def _same_obj(self, node: int) -> List[int]:
+        """1e: the nodes whose buffer input an ``==`` makes the same
+        object as *node*'s (ir-core ``tree.same_objects``); per table."""
+        t = self.t
+        by = t.__dict__.get("_same_obj")
+        if by is None:
+            by = t.__dict__["_same_obj"] = {}
+            for a, b in getattr(t.tree, "same_objects", None) or ():
+                by.setdefault(a, []).append(b)
+                by.setdefault(b, []).append(a)
+        return by.get(node, ())
+
+    def _same_obj_cands(self, scope: int) -> frozenset:
+        """1e: the traversals in parallel *scope*'s branches tied by
+        ``==`` to one in another branch, whose producers ``par_infer`` runs
+        before the parallel; per table."""
+        t = self.t
+        if not getattr(t.tree, "same_objects", None):
+            return frozenset()
+        memo = t.__dict__.setdefault("_same_obj_cands", {})
+        got = memo.get(scope)
+        if got is None:
+            sites = {t.sites[st][1]: st for st in t.scope_sites[scope]}
+            got = memo[scope] = frozenset(
+                c for c, st in sites.items()
+                if any(o in sites and t.concurrent(st, sites[o]) is not None
+                       for o in self._same_obj(c)))
+        return got
+
+    def _hoist_cands(self, scope: int) -> frozenset:
+        """The traversals in parallel *scope*'s branches that may have an
+        action inferred through shapes which locks a pool its branches
+        share (``par_infer``); per table."""
+        t = self.t
+        memo = t.__dict__.setdefault("_hoist_cands", {})
+        got = memo.get(scope)
+        if got is None:
+            shared = t.par[scope].shared
+            nodes = self.shape_inf.nodes
+            got = set()
+            for st in t.scope_sites[scope]:
+                c = t.sites[st][1]
+                for pk in t.nodes_picks[c]:
+                    nids = {p for _, ns in pk.infer_nodes for p in ns}
+                    if any(p in nodes and cl.lock and pid in shared
+                           for p in nids for cl in t.claims[p] for _, pid in cl.pools):
+                        got.add(c)
+            got = memo[scope] = frozenset(got)
+        return got
+
+    def _unfed(self, scope: int, seed: int, comp, all_picks: bool = False,
+               par: Optional[frozenset] = None):
         """The traversals of *scope* (in site order) whose buffer input no
         completed object fits (or whose state input the current object does
         not satisfy), each as the arguments ``_infer_next`` takes for it.
         A traversal an explicit action earlier in the block may feed is
         left out. Only inputs with inferred candidates count, unless
         *all_picks* (then ``infer_nodes`` may be empty). (*comp*: the
-        entering frame's component instance.)"""
+        entering frame's component instance.) *par* (G5, ``par_infer``):
+        only these traversals, and an action earlier in the block feeds one
+        only if it is not concurrent with it."""
         t = self.t
         sites = [st for st in t.scope_sites[scope]
                  if t.tree.nodes[t.sites[st][1]].inferred_for is None]
         for k, st in enumerate(sites):
             c = t.sites[st][1]
-            if c not in t.cone_of:
+            if c not in t.cone_of or par is not None and c not in par:
                 continue
             pk = next((x for x in t.nodes_picks[c] if all_picks or x.infer_nodes), None)
             si = [x for _, by in getattr(t.tree.nodes[c], "state_infer", ()) for x in by]
@@ -1985,11 +2928,10 @@ class Activation:
             if pk is not None:
                 mine = {p for _, p in pk.pools}
                 if any(mine & {p for w in t.buffer_writes[t.sites[o][1]] for _, p in w.pools}
-                       for o in sites[:k]):
+                       for o in sites[:k] if par is None or t.concurrent(o, st) is None):
                     continue
             cone = t.cones[t.cone_of[c]]
-            enabled = tuple(i for i, x in enumerate(cone.constraints)
-                            if self._in_force(x, c, st))
+            enabled = self._enabled(cone, c, st)
             pins = []
             for i, v in enumerate(cone.vars):
                 pin = self._pin(v, c, None, probe=True)
@@ -2027,10 +2969,10 @@ class Activation:
         what the probe in ``_infer_next`` found stands."""
         t = self.t
         pk = next((x for x in t.nodes_picks[c]), None)
-        if pk is None:
+        if pk is None or p in self.shape_inf.nodes:
+            # G4b: the arrangement that chose *p* served *c* already
             return True
-        enabled = tuple(i for i, x in enumerate(cone.constraints)
-                        if self._in_force(x, c, st))
+        enabled = self._enabled(cone, c, st)
         blob = t.blob(cone, enabled)
         vals = self._attempt(c, cone, blob, self._infer_pins(c, p, cone, pins), seed,
                              write=False, enabled=enabled)
@@ -2235,20 +3177,34 @@ class Activation:
             self.attr_held = held & self.attr_claimed
         try:
             probed = set()
-            for st in t.scope_sites[scope]:
+            # 4h: a branch's own activity constraints (`select { d1; d2; }`,
+            # Ex 157) also bind traversals still to come after the select
+            inner = {scope, *t.scope_nested[scope]}
+            K = SC.ScopeConstraintKind
+            later = []
+            for cone in t.cones:
+                for c in cone.constraints:
+                    if c.kind != K.ACTIVITY or c.scope not in inner:
+                        continue
+                    for n in c.nodes:
+                        if n in targets or self.committed[n]:
+                            continue
+                        st = self._pending_site(n)
+                        if st is not None:
+                            later.append(st)
+            for st in list(t.scope_sites[scope]) + later:
                 node = t.sites[st][1]
                 if not self.scope_live(t.sites[st][2]) or node in probed:
                     continue
                 probed.add(node)
                 tn = t.tree.nodes[node]
-                if (t.nodes_picks[node] or getattr(tn, "stream_infer", None)
+                if (t.nodes_picks[node] or node in self.shape_inf.streams
                         or getattr(tn, "state_infer", None)
                         or t.addr_claims[node] or node in t.inferred
                         or node not in t.cone_of):
                     continue            # (no cone: its own problem, unconditional)
                 cone = t.cones[t.cone_of[node]]
-                enabled = tuple(i for i, c in enumerate(cone.constraints)
-                                if self._in_force(c, node, st))
+                enabled = self._enabled(cone, node, st)
                 if not enabled:
                     continue
                 pins = []
@@ -2275,6 +3231,7 @@ class Activation:
             outer = chain[chain.index(scope) + 1:] if scope in chain else chain
             on, tried = set(self.infer_on), self.infer_tried.get(c)
             saved = None if tried is None else list(tried)
+            shaped = self.shape_inf.snapshot()
             self.infer_tried[c] = []
             try:
                 pre = not any(sc in t.atomic for sc in outer)
@@ -2283,6 +3240,7 @@ class Activation:
                     if p is None or self._fed_by(c, st, p, need[5], need[6], seed):
                         break
             finally:
+                self.shape_inf.restore(shaped)
                 self.infer_on.clear()
                 self.infer_on.update(on)
                 if saved is None:
@@ -2353,7 +3311,7 @@ class Activation:
                     continue
                 if scope in chain[:i]:
                     self.chosen[scope] = fp[0]
-                below = chain[i - 1] if i else ("site", st)
+                below = chain[i - 1] if i else ("site", t.site_home[st])
                 bi = next((j for j, br in enumerate(t.par[sc].branches) if br.key == below), None)
                 if bi is None:
                     continue
@@ -2387,9 +3345,9 @@ class Activation:
                 for k, sc in enumerate(chain):
                     if sc not in t.par or sc not in mine:
                         continue
-                    ky = chain[k - 1] if k else ("site", sty)
+                    ky = chain[k - 1] if k else ("site", t.site_home[sty])
                     i = mine.index(sc)
-                    kx = mine[i - 1] if i else ("site", site)
+                    kx = mine[i - 1] if i else ("site", t.site_home[site])
                     if ky != kx and all(self._chosen(s2, sc) for s2 in chain[:k]
                                         if t.tree.scopes[s2].kind == SC.ScopeKind.SELECT_BRANCH):
                         return True
@@ -2397,19 +3355,24 @@ class Activation:
         return False
 
     def _infer_next(self, node, site, infer_nodes, seed, frame, cone, pins,
-                    pre: bool = False) -> Optional[int]:
+                    pre: bool = False, pk=None) -> Optional[int]:
         """M9a3: no completed object fits a buffer input of *node* (M9a5: or
         its state input's current object does not): the next of
-        *infer_nodes* (``(instance, [node, ...])``) to run first (its
-        constraints turned on), in an order drawn from *seed* among those
-        not tried yet for this solve whose constraints and *node*'s can
-        hold together (a probe solve) -- None when none is left. A
-        producer whose object did not fit is turned off again
-        (chronological retry). Inside an atomic block none is, unless
-        *pre*: the block's entry choosing them for it (M9a7)."""
+        *infer_nodes* (``(instance, [node, ...])``) to run first -- None
+        when none is left. A buffer input's are shape nodes, and the next
+        is its arrangement's (G4d, ``shape_infer``). A state input's are
+        writers: the next has its constraints turned on, in an order drawn
+        from *seed* among those not tried yet for this solve whose
+        constraints and *node*'s can hold together (a probe solve); a
+        writer whose object did not fit is turned off again (chronological
+        retry). Inside an atomic block none is, unless *pre*: the block's
+        entry choosing them for it (M9a7). *pk*: the buffer input's pick
+        to arrange for (4k2b2b)."""
         import random
         if not infer_nodes or (not pre and self._in_atomic(node, site)):
             return None
+        if self.shape_inf.owns(infer_nodes):
+            return self.shape_inf.next(node, site, seed, frame, cone, pins, pk=pk)
         comp = getattr(frame, "comp", None)
         insts = [nids for k, nids in infer_nodes if k == comp]
         if not insts:
@@ -2427,8 +3390,7 @@ class Activation:
         for p in left:
             tried.append(p)
             self.infer_on.add(p)
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, node, site))
+            enabled = self._enabled(cone, node, site)
             if self._attempt(node, cone, self.t.blob(cone, enabled),
                              self._infer_pins(node, p, cone, pins), seed,
                              write=False) is not None \
@@ -2436,44 +3398,6 @@ class Activation:
                 return p
             self.infer_on.discard(p)
         return None
-
-    def _stream_pick(self, node, site, seed, frame, cone, pins) -> List[int]:
-        """M9a6b: a stream reference of *node* with no partner in the
-        activity: one of its inferred partners (``stream_infer``) is turned
-        on, in an order drawn from *seed* among those whose constraints and
-        *node*'s can hold together (a probe solve). The partners are
-        started with *node* once it commits."""
-        import random
-        t = self.t
-        comp = getattr(frame, "comp", None)
-        picked = []
-        for field, by in t.tree.nodes[node].stream_infer:
-            for _, nids in by:
-                for q in nids:
-                    self.infer_on.discard(q)   # last traversal's partner
-            insts = [nids for k, nids in by if k == comp]
-            if not insts and len(by) == 1:
-                insts = [by[0][1]]
-            left = [q for nids in insts for q in nids]
-            random.Random(seed).shuffle(left)
-            for q in left:
-                self.infer_on.add(q)
-                enabled = tuple(i for i, c in enumerate(cone.constraints)
-                                if self._in_force(c, node, site))
-                if self._attempt(node, cone, t.blob(cone, enabled), pins, seed,
-                                 write=False) is not None:
-                    picked.append(q)
-                    break
-                self.infer_on.discard(q)
-            else:
-                n = t.nodes[node]
-                raise ScopeUnsatError(
-                    "stream %r of traversal %r (%s) has no partner in the activity, "
-                    "and no inferred partner can take its object (tried %s)" % (
-                        field, n.path or "<root>", n.type_qname,
-                        ", ".join("%s (%s)" % (t.nodes[q].path, t.nodes[q].type_qname)
-                                  for q in left) or "none"))
-        return picked
 
     def _chain_probe(self, node, site, chain, seed, cone, pins) -> bool:
         """M9a5c: whether the last writer of *chain* (inferred nodes, run
@@ -2490,8 +3414,7 @@ class Activation:
         for q in si:
             self.infer_on.add(q)
             run = chain + [q]
-            enabled = tuple(i for i, c in enumerate(cone.constraints)
-                            if self._in_force(c, node, site))
+            enabled = self._enabled(cone, node, site)
             ok = self._attempt(node, cone, t.blob(cone, enabled),
                                self._infer_pins(node, run, cone, pins), seed,
                                write=False) is not None \
@@ -2530,6 +3453,10 @@ class Activation:
         if last is not obj:
             objs[obj[2]] = last
             last[2] = obj[2]
+        if not objs:
+            # an empty count kept would be sorted by every later pick
+            # (_candidates): one object read N times made a run O(N^2)
+            del by[obj[1]]
         obj[1] += 1
         nxt = by.setdefault(obj[1], [])
         obj[2] = len(nxt)
@@ -2542,11 +3469,6 @@ class Activation:
         fixed = ", ".join(
             "%s=%s" % (v.name, self._list_text(val) if v.array else _domain_value(val, v))
             for _, v, val in pins) or "(none)"
-        # F3.8b: the constraints in force that conflict, by source line
-        from .unsat_core import describe, unsat_core
-        core = [] if cone.id in t.array_cones else unsat_core(
-            t._problem(cone, tuple(enabled)),
-            {i: _domain_value(val, v) for i, v, val in pins})
         msg = ("no values for traversal %r (%s) satisfy the constraints in force: "
                "%s; with %s" % (n.path or "<root>", n.type_qname, cons, fixed))
         # the host's fixed values: an export's arguments, a field override
@@ -2557,11 +3479,100 @@ class Activation:
                 host.append("%s=%s" % (v.name, b[0]))
         if host:
             msg += "; fixed by the caller: " + ", ".join(host)
-        if core:
-            msg += "; " + describe(core)
+        # F3.8b: the constraints in force that conflict, by source line
+        text, core = self._conflict(cone, enabled, pins)
+        if text:
+            msg += "; " + text
+        msg += self._state_cut_hint(node, pins, text)
+        why = self.chains.why(node)
+        if why:
+            msg += "; " + why
         e = ScopeUnsatError(msg)
-        e.core = [c.loc for c in core]
+        e.core = core
         raise e
+
+    def _pick_cut_hint(self, node, pk) -> str:
+        """The traversals whose output buffer input *pk* tried, each having
+        chosen its object without lookahead to *node*'s constraints."""
+        t = self.t
+        mine = {p for _, p in pk.pools}
+        by = [n for n in range(len(t.nodes)) if self.committed[n] and n != node
+              and "$infer" not in t.nodes[n].path
+              and any(p in mine for w in t.buffer_writes[n] for _, p in w.pools)]
+        if not by:
+            return ""
+        names = ", ".join("%r (%s)" % (t.nodes[n].path or "<root>", t.nodes[n].type_qname)
+                          for n in by[:4]) + (", ..." if len(by) > 4 else "")
+        return ("; %s output %s without lookahead to this input's constraints (%s)"
+                % (names, "it" if len(by) == 1 else "them", self.CUT_DOC))
+
+    #: What an inexact-cut hint points the reader to.
+    CUT_DOC = "an inexact cut, pssc docs/design/cut-points.md §3"
+
+    def _state_cut_hint(self, node, pins, conflict: str) -> str:
+        """The traversals that output the state objects *node* reads, when
+        the conflict needs those values: they chose them without lookahead
+        to *node*'s constraints (step 5). "" when there are none."""
+        t = self.t
+        state = self.__dict__.get("_state_slot")
+        if state is None:
+            state = self._state_slot = {s: p.id for p in t.pools
+                                        if p.kind == "state" for s in p.slots}
+        by = {}
+        for _, v, _ in pins:
+            pid = state.get(v.live_from) if v.node == node else None
+            w = self.state_by.get(pid) if pid is not None else None
+            if w is None or "$infer" in t.nodes[w].path:
+                continue
+            if conflict and "given " not in conflict:
+                continue
+            if conflict and "%s=" % v.name not in conflict.split("given ", 1)[1]:
+                continue
+            by.setdefault(pid, w)
+        return "".join(
+            "; %s's current object was output by %r (%s), which chose it without "
+            "lookahead to this traversal's constraints on it (%s)"
+            % (self._pool_name(pid), t.nodes[w].path or "<root>", t.nodes[w].type_qname,
+               self.CUT_DOC) for pid, w in sorted(by.items()))
+
+    def _conflict(self, cone, enabled, pins) -> Tuple[str, list]:
+        """The constraints of *cone* in force (*enabled*) that conflict
+        under *pins* (``[(i, var, value)]``), each with its traversal and
+        line, and the pinned values the conflict needs; with their
+        locations. ("", []) when no core can be found."""
+        from .unsat_core import explain
+        t = self.t
+        if cone.id in t.array_cones or not enabled:
+            return "", []
+        enabled = tuple(enabled)
+        core, need = explain(t._problem(cone, enabled),
+                             {i: _domain_value(val, v) for i, v, val in pins})
+        if not core:
+            return "", []
+        at = {id(cone.constraints[i].constraint): i for i in enabled}
+        parts = []
+        for c in core:
+            i = at.get(id(c))
+            where = "%s:%d" % (c.loc.file or "", c.loc.line or 0)
+            if i is None:
+                parts.append(where)
+                continue
+            parts.append("%s: %s (%s)" % (self._owner(cone, i), self._con_own(cone, i), where))
+        text = "conflicting constraints: " + ", ".join(parts)
+        given = [(cone.vars[i].name, val) for i, val in sorted(need.items())]
+        if given:
+            text += "; given " + ", ".join("%s=%s" % g for g in given)
+        return text, [c.loc for c in core]
+
+    def _owner(self, cone, i) -> str:
+        n = self.t.nodes[cone.constraints[i].owner]
+        return "%s (%s)" % (n.path or "<root>", n.type_qname)
+
+    def _con_own(self, cone, i) -> str:
+        """Constraint *i*'s text, its owner's fields named from the owner."""
+        path = self.t.nodes[cone.constraints[i].owner].path
+        text = self.t.con_text(cone, i)
+        return text.replace(path + ".", "") if path else text
 
     def _list_text(self, h) -> str:
         if self.heap is None:
@@ -2593,6 +3604,19 @@ def _loop_counter(frame, v) -> int:
 def _busy_word(v, mask: int) -> int:
     """Busy variable *v*'s word of a pool's busy *mask* (busy_word)."""
     return (mask >> (SC.BUSY_WORD_BITS * v.busy_word)) & ((1 << v.width) - 1)
+
+
+def _slots_read(x, out: List[int]) -> List[int]:
+    """The object slots (``ExprRefField``) constraint IR *x* reads."""
+    if isinstance(x, E.ExprRefField):
+        out.append(x.index)
+    elif dc.is_dataclass(x) and not isinstance(x, type):
+        for f in dc.fields(x):
+            v = getattr(x, f.name)
+            for y in (v if isinstance(v, list) else (v,)):
+                if dc.is_dataclass(y) and not isinstance(y, type):
+                    _slots_read(y, out)
+    return out
 
 
 def _domain_value(val: int, v) -> int:
@@ -2639,8 +3663,22 @@ def describe(c, names: List[str]) -> str:
         if isinstance(e, E.ExprCall) and isinstance(e.func, E.ExprAttribute):
             return "%s.%s()" % (ex(e.func.value), e.func.attr)   # l.size()
         return type(e).__name__
-    if isinstance(c, C.ConstraintExpr):
-        return ex(c.expr)
-    if isinstance(c, C.ConstraintSoft):
-        return "soft " + ex(c.expr)
-    return type(c).__name__
+    def body(cs) -> str:
+        return con(cs[0]) if len(cs) == 1 else "{ %s }" % "; ".join(con(x) for x in cs)
+
+    def con(c) -> str:
+        if isinstance(c, C.ConstraintExpr):
+            return ex(c.expr)
+        if isinstance(c, C.ConstraintSoft):
+            return "soft " + ex(c.expr)
+        if isinstance(c, C.ConstraintImplies):
+            return "%s -> %s" % (ex(c.antecedent), body(c.body))
+        if isinstance(c, C.ConstraintIfElse):
+            s = "if (%s) %s" % (ex(c.cond), body(c.then_body))
+            return s + (" else %s" % body(c.else_body) if c.else_body else "")
+        if isinstance(c, C.ConstraintUnique):
+            return "unique { %s }" % ", ".join(ex(x) for x in c.items)
+        if isinstance(c, C.ConstraintForeach):
+            return "foreach (%s[%s]) %s" % (ex(c.array), c.index_var, body(c.body))
+        return type(c).__name__
+    return con(c)

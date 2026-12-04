@@ -87,6 +87,9 @@ fork_seed(parent_origin, keyed_index(key, n))
 - **SELECT** draws once against the cumulative weights, branches considered in
   declaration order; the first branch whose cumulative weight exceeds the draw
   wins (`select_choice`). Zero-weight branches are unreachable.
+- **Activity `match`** with two or more matching choices draws once,
+  `urandom_range(0, hits - 1)` on the frame's stream, and runs the k-th match in
+  declaration order (LRM 11.4.6 d). One match or none draws nothing.
 - **Loop iterations** sequence in order; each iteration that forks/draws does so
   against the loop body's stream in iteration order.
 - **Flow-object binding** resolves consumers in declaration order, and for each

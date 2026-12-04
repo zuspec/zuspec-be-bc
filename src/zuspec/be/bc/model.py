@@ -295,6 +295,10 @@ BUILTIN_URANDOM_RANGE = BUILTIN_BASE + 18
 BUILTIN_FILE_READ = BUILTIN_BASE + 19
 BUILTIN_FILE_READ_LINES = BUILTIN_BASE + 20
 BUILTIN_FILE_WRITE_LINES = BUILTIN_BASE + 21
+#: std_pkg ``format(fmt, args...)`` (21.1.2): args = (msg_idx,), a ``messages``
+#: entry as for ``print()`` (first slot 0) -> a new heap string, the text
+#: ``print()`` would give. Refused by the C engine as the heap, like file_read.
+BUILTIN_FORMAT = BUILTIN_BASE + 22
 
 
 def is_orchestration(op: Op) -> bool:
@@ -1521,7 +1525,7 @@ class ZbcModel:
         return rec.to_bytes()
 
     _NONE = 0xFFFFFFFF
-    _CON_KINDS = ("type", "activity", "with", "comp", "infer")
+    _CON_KINDS = ("type", "activity", "with", "comp", "infer", "flow")
 
     def _serialize_activations(self) -> bytes:
         """ACT: each activation's tree (nodes, scopes, sites, cones, pools),
@@ -1579,19 +1583,77 @@ class ZbcModel:
             r.n_pools = n // 2
             return add("write", r)
 
+        def shapes(t):
+            # G7 (scenario-shapes design): what a run arranges from -- the
+            # stream groups, the shapes it reads (each shape node's and each
+            # consumer's own), each shape node's template, built here where
+            # the constraints are, and its consumers' cones' read sets
+            # (con_vars: an image keeps no constraint to compute them from).
+            # A u32-list index, 0 when the tree has no shape node.
+            tree = t.tree
+            sn = getattr(tree, "shape_nodes", None) or {}
+            ties = getattr(tree, "same_objects", None) or []
+            if not sn and not ties:
+                return 0
+            from .interp.shape_infer import shape_template
+            ss = getattr(tree, "stream_shapes", None) or {}
+            pre = getattr(tree, "shape_templates", None) or {}
+            cons = {(n.id, k) for n in tree.nodes for pk in n.picks
+                    for k, ns in (getattr(pk, "infer_nodes", None) or ())
+                    if any(p in sn for p in ns)}
+            cons |= {(n, k) for (n, _), grp in ss.items() for k, _ in grp}
+            keys = sorted(set(sn.values()) | {(k, tree.nodes[n].type_qname) for n, k in cons})
+            out = [len(ss)]
+            for (n, f), grp in sorted(ss.items()):
+                out += [n, st(f), len(grp)] + [w for k, ns in grp for w in [k, len(ns)] + list(ns)]
+            got = [sh for sh in (tree.shapes.of(*k) for k in keys) if sh is not None]
+            out.append(len(got))
+            for sh in got:
+                out += [sh.inst, st(sh.action), len(sh.slots)] + list(sh.slots) + [len(sh.ports)]
+                for pt in sh.ports:
+                    out += ([st(pt.field), st(pt.kind), int(pt.output), len(pt.slots)]
+                            + list(pt.slots) + list(pt.index) + [len(pt.names)]
+                            + [st(x) for x in pt.names] + [int(bool(x)) for x in pt.rand]
+                            + [len(pt.cands)] + [w for c in pt.cands for w in
+                                                 (c.inst, st(c.action), st(c.field),
+                                                  int(c.explicit))])
+            out.append(len(sn))
+            for p in sorted(sn):
+                k, an = sn[p]
+                buf, nv, reads, comp = pre[p] if p in pre else shape_template(
+                    t, p, tree.shapes.of(k, an))
+                off, size = (N, 0) if buf is None else bl(bytes(buf))
+                out += ([p, k, st(an), off, size, nv, len(reads)] + sorted(reads)
+                        + [len(comp)] + [w for i, cs, wd, sg in comp for w in (i, cs, wd, int(sg))])
+            cids = sorted({t.cone_of[n] for n, _ in cons if n in t.cone_of})
+            out.append(len(cids))
+            for cid in cids:
+                cv = t.con_vars(t.cones[cid])
+                out += [cid, len(cv)] + [w for r in cv for w in [len(r)] + list(r)]
+            if ties:
+                # INF.10: inputs constrained ``==`` share one object (flags
+                # bit 1 says this tail is there)
+                out += [len(ties)] + [w for a, b in ties for w in (a, b)]
+            if not lst:
+                lst.append(0)   # index 0 means "none"
+            return ul(out)[0]
+
         for coro in sorted(acts):
             t = acts[coro]
             tree = t.tree
+
             a = REC["zbc_act"]()
             a.coro, a.size, a.root, a.type = coro, tree.size, st(tree.root), st(tree.type_qname)
-            a.flags = 1 if tree.lookahead else 0
+            a.flags = ((1 if tree.lookahead else 0)
+                       | (2 if getattr(tree, "same_objects", None) else 0))
             a.node0, a.n_nodes = cnt["node"], len(tree.nodes)
             for i, n in enumerate(tree.nodes):
                 assert n.id == i, (n.id, i)
                 r = REC["zbc_actnode"]()
                 r.path, r.type, r.base, r.size = st(n.path), st(n.type_qname), n.base, n.size
                 r.parent, r.decl_scope, r.comp_slot = opt(n.parent), opt(n.decl_scope), opt(n.comp_slot)
-                r.comp0, r.n_comp = ul(n.comp)
+                # an inferred node's offset from its consumer may be negative
+                r.comp0, r.n_comp = ul([c & 0xFFFFFFFF for c in n.comp])
                 r.child0, r.n_children = ul(n.children)
                 ac = getattr(n, "addr_claims", None) or ()
                 carry = getattr(n, "addr_carry", None) or ()
@@ -1630,8 +1692,10 @@ class ZbcModel:
                 inf = getattr(n, "inferred_for", None)
                 r.infer0 = N if inf is None else ul([inf[0], st(inf[1]), inf[2]])[0]
                 si = getattr(n, "state_infer", None) or ()
-                sm = getattr(n, "stream_infer", None) or ()
-                if si or sm:
+                # stream partners: none since G4d (shapes); the group stays
+                # in the format, empty
+                sm = ()
+                if si:
                     if not lst:
                         lst.append(0)   # index 0 means "none"
                     r.sinfer0, _ = ul([v for grp in (si, sm)
@@ -1714,6 +1778,7 @@ class ZbcModel:
                 r.leaf0, r.n_leaves = ul([st(x) for x in p.leaves])
                 r.init0, r.n_init = ul(p.init_slots)
                 add("pool", r)
+            a.shape0 = shapes(t)
             a.names0, a.n_names = ul([st(x) for x in t.names])
             a.init0, a.n_init = cnt["init"], len(t.init_values) + len(getattr(t, "uid_slots", ()))
             from .interp.activation import UID
@@ -1842,8 +1907,8 @@ class ZbcModel:
             return out
 
         def state_infer(i):
-            # state writers, then stream partners (M9a6b): each a count
-            # then its groups
+            # state writers, then stream partners (M9a6b; empty since
+            # G4d): each a count then its groups
             out = ([], [])
             if not i:
                 return out
@@ -1859,6 +1924,63 @@ class ZbcModel:
         def write(w):
             return SC.ScStateWrite(ref=strings[w.ref], src=ul(w.src0, w.n_src),
                                    pools=pairs(w.pool0, w.n_pools))
+
+        def shapes(i, tree, ties=False):
+            # G7: the shape section (see the writer); sets the tree's shape
+            # tables and returns the consumers' cones' read sets
+            from zuspec.ir.core.xf.pss_lower import shapes as SH
+            from .interp.shape_infer import ImageShapes
+            tree.shape_nodes, tree.stream_shapes, tree.shape_templates = {}, {}, {}
+            tree.shapes = ImageShapes({})
+            if not i:
+                return {}
+            at = [i]
+
+            def take(n=1):
+                xs = lst[at[0]:at[0] + n]
+                at[0] += n
+                return xs
+
+            def one():
+                return take()[0]
+            for _ in range(one()):
+                n, f, m = take(3)
+                grp = []
+                for _ in range(m):
+                    k, c = take(2)
+                    grp.append((k, take(c)))
+                tree.stream_shapes[(n, strings[f])] = grp
+            for _ in range(one()):
+                inst, an, ns = take(3)
+                slots = tuple(take(ns))
+                ports = []
+                for _ in range(one()):
+                    f, kd, o, np_ = take(4)
+                    psl, pix = tuple(take(np_)), tuple(take(np_))
+                    nn = one()
+                    names = tuple(strings[x] for x in take(nn))
+                    rand = tuple(bool(x) for x in take(nn))
+                    cands = tuple(SH.ShapeCand(c[0], strings[c[1]], strings[c[2]], bool(c[3]))
+                                  for c in (take(4) for _ in range(one())))
+                    ports.append(SH.ShapePort(field=strings[f], kind=strings[kd], output=bool(o),
+                                              pool=None, slots=psl, index=pix, cands=cands,
+                                              names=names, rand=rand))
+                tree.shapes.table[(inst, strings[an])] = SH.ScShape(
+                    inst=inst, action=strings[an], slots=slots, constraints=[], ports=ports,
+                    residual=(), viable=True)
+            for _ in range(one()):
+                p, k, an, off, size, nv, nr = take(7)
+                reads = frozenset(take(nr))
+                comp = tuple((c[0], c[1], c[2], bool(c[3])) for c in (take(4) for _ in range(one())))
+                tree.shape_nodes[p] = (k, strings[an])
+                tree.shape_templates[p] = (None if off == N else blob(off, size), nv, reads, comp)
+            cvs = {}
+            for _ in range(one()):
+                cid, nc = take(2)
+                cvs[cid] = [tuple(take(one())) for _ in range(nc)]
+            if ties:
+                tree.same_objects = [tuple(take(2)) for _ in range(one())]
+            return cvs
         out = {}
         for a in acts:
             tnodes = []
@@ -1866,7 +1988,7 @@ class ZbcModel:
                 tnodes.append(SC.ScActionNode(
                     id=i, path=strings[r.path], type_qname=strings[r.type], base=r.base,
                     size=r.size, parent=opt(r.parent), decl_scope=opt(r.decl_scope),
-                    children=ul(r.child0, r.n_children), comp=ul(r.comp0, r.n_comp),
+                    children=ul(r.child0, r.n_children), comp=[c - (c >> 31 << 32) for c in ul(r.comp0, r.n_comp)],
                     comp_slot=opt(r.comp_slot),
                     addr_claims=[(strings[q[0]], opt(q[1]), q[2], opt(q[3])) for q in
                                  (ul(r.addr0 + 1 + 4 * j, 4)
@@ -1885,7 +2007,6 @@ class ZbcModel:
                                            infer_nodes=infer_nodes(k.infer0, k.n_infer))
                            for k in picks[r.pick0:r.pick0 + r.n_picks]],
                     state_infer=state_infer(r.sinfer0)[0],
-                    stream_infer=state_infer(r.sinfer0)[1],
                     inferred_for=None if r.infer0 == N else (
                         lst[r.infer0], strings[lst[r.infer0 + 1]], lst[r.infer0 + 2])))
             tcones = []
@@ -1923,11 +2044,13 @@ class ZbcModel:
                                  init_slots=ul(r.init0, r.n_init))
                        for r in pools[a.pool0:a.pool0 + a.n_pools]],
                 lookahead=bool(a.flags & 1))
+            cvs = shapes(a.shape0, tree, bool(a.flags & 2))
             init = {}
             for r in inits[a.init0:a.init0 + a.n_init]:
                 v = r.value - (1 << 64) if r.value >> 63 else r.value
                 init[r.slot] = UID if r.unknown == 2 else None if r.unknown else v
             t = out[a.coro] = ActivationTable(tree, [strings[x] for x in ul(a.names0, a.n_names)], init)
+            t._con_vars.update(cvs)
             for c in cones[a.cone0:a.cone0 + a.n_cones]:
                 ks = cons[c.con0:c.con0 + c.n_cons]
                 t.load_cone(c.id, blob(c.base_off, c.base_size),

@@ -17,7 +17,7 @@ from zuspec.ir.core import expr as E
 
 from ..model import Op
 from .context import CoroCtx
-from .procedural import eval_expr, _array_len, _Var, proc_state
+from .procedural import eval_expr, type_of, _array_len, _is_list, _Var, proc_state
 from .types import I32
 from .errors import LoweringError
 
@@ -54,13 +54,16 @@ def lower_loop(ctx: CoroCtx, s: SC.ScLoop) -> None:
     """Counted (``repeat``) and conditional (``whiledo`` / ``dowhile``) loops.
 
     ``foreach`` over a fixed-size data array is a counted loop of the array's
-    size, its index the foreach index variable; over a list/map/set it is
-    deferred and rejected cleanly.
+    size, its index the foreach index variable; over a list, map or set see
+    ``_lower_foreach_coll``.
     """
     if s.kind == "repeat":
         _lower_counted(ctx, s)
     elif s.kind == "foreach":
         n = _array_len(ctx, s.collection) if s.collection is not None else None
+        if n is None and s.collection is not None and _is_list(ctx, s.collection):
+            _lower_foreach_coll(ctx, s)
+            return
         if n is None:
             raise LoweringError(
                 "foreach in an activity is supported over a fixed-size array "
@@ -78,6 +81,31 @@ def lower_loop(ctx: CoroCtx, s: SC.ScLoop) -> None:
             f"repeat / whiledo / dowhile)",
             loc=getattr(s, "loc", None),
         )
+
+
+def _lower_foreach_coll(ctx: CoroCtx, s: SC.ScLoop) -> None:
+    """``foreach`` over a list or set (11.4.3): a counted loop of its
+    run-time size, read once when the loop starts; the body reads the
+    iterator as ``coll[index]`` (ast2ir), a set by position in insertion
+    order (a ``with`` reads it as an input array of the solve). Over a map
+    it is refused."""
+    ct = type_of(ctx, s.collection)
+    if ct.kind == "map":
+        raise LoweringError(
+            "foreach over a map in an activity is not supported by bc; "
+            "foreach over a list of its keys instead",
+            loc=getattr(s, "loc", None))
+    if ct.kind == "set" and s.index_var and not s.index_var.endswith("$i"):
+        # 11.4.3: "For sets, an index variable shall not be specified"
+        # (ast2ir names a hidden index ``<iterator>$i``)
+        raise LoweringError(
+            "foreach over a set cannot name an index variable ('%s')"
+            % s.index_var, loc=getattr(s, "loc", None))
+    count = E.ExprCall(func=E.ExprAttribute(value=s.collection, attr="size"),
+                       args=[])
+    _lower_counted(ctx, SC.ScLoop(
+        kind="repeat", count=count, index_var=s.index_var, body=s.body,
+        scope=s.scope).copy_loc(s))
 
 
 def _lower_counted(ctx: CoroCtx, s: SC.ScLoop) -> None:
@@ -180,14 +208,19 @@ def lower_match(ctx: CoroCtx, s: SC.ScMatch) -> None:
     The subject is evaluated once; each non-default choice tests it against
     its open_range_list and branches over its body on a miss. A default
     choice (``pattern is None``) runs when no choice matched; with no
-    default, no match is an error (11.4.6 g). Choices are tried in
-    declaration order: where several match, the first runs (11.4.6 d asks
-    for a random one of them; overlapping choices are not randomized yet).
+    default, no match is an error (11.4.6 g). Where several choices match,
+    one of them is drawn at random (11.4.6 d): every predicate is evaluated
+    up front, and with two or more hits ``urandom_range(0, hits - 1)`` on
+    the frame's seed stream picks the k-th; a single hit draws nothing, so
+    seeds of non-overlapping matches are unchanged.
     """
     if not s.cases:
         return
     from .procedural import ev, _runtime_error
     subj, st_ = ev(ctx, s.subject)
+    if _may_overlap([c.pattern for c in s.cases if c.pattern is not None]):
+        _lower_match_random(ctx, s, subj, st_)
+        return
     default = None
     end_jumps = []
     for case in s.cases:
@@ -200,6 +233,86 @@ def lower_match(ctx: CoroCtx, s: SC.ScMatch) -> None:
         _lower_body(ctx, case.body)
         end_jumps.append(ctx.emit(Op.BR, (0,)))   # matched: jump past the rest
         _patch_target(ctx, miss, len(ctx.code))    # miss -> next case
+    if default is not None:
+        ctx.scope_enter(getattr(default, "scope", None))
+        _lower_body(ctx, default.body)
+    else:
+        _runtime_error(ctx, "match: no choice matches and there is no "
+                            "default (LRM 11.4.6 g)")
+    for j in end_jumps:
+        _patch_target(ctx, j, len(ctx.code))
+
+
+def _const_spans(pat):
+    """``[(lo, hi), ...]`` of a choice whose bounds are integer constants
+    (None: some bound is not, or is open)."""
+    items = pat.ranges if isinstance(pat, E.ExprRangeList) else [pat]
+    out = []
+    for it in items:
+        lo, hi = ((it.lower, it.upper if it.upper is not None else it.lower)
+                  if isinstance(it, E.ExprRange) else (it, it))
+        if not all(isinstance(b, E.ExprConstant) and isinstance(b.value, int)
+                   for b in (lo, hi)):
+            return None
+        out.append((lo.value, hi.value))
+    return out
+
+
+def _may_overlap(pats) -> bool:
+    """Whether two of the choices *pats* can match one subject value; with
+    constant bounds this is decided here, so the plain chain is kept."""
+    if len(pats) < 2:
+        return False
+    spans = []
+    for i, p in enumerate(pats):
+        sp = _const_spans(p)
+        if sp is None:
+            return True
+        spans += [(lo, hi, i) for lo, hi in sp]
+    spans.sort()
+    reach = []                  # (hi, choice) of each choice seen so far
+    for lo, hi, i in spans:
+        if any(h >= lo and j != i for h, j in reach):
+            return True
+        reach.append((hi, i))
+    return False
+
+
+def _lower_match_random(ctx: CoroCtx, s: SC.ScMatch, subj: int, st_) -> None:
+    """:func:`lower_match` with two or more non-default choices: choice i
+    runs when it matches and is the k-th match, k drawn among the hits."""
+    from .procedural import _op, _runtime_error, emit_import
+    from ..model import INSTR_F_HAS_RET, BUILTIN_URANDOM_RANGE
+    cases = [c for c in s.cases if c.pattern is not None]
+    default = next((c for c in s.cases if c.pattern is None), None)
+    preds = [_choice_pred(ctx, subj, st_, c.pattern) for c in cases]
+    before = [ctx.emit_const(0)]          # hits before choice i
+    for p in preds:
+        before.append(_op(ctx, Op.ADD, before[-1], p))
+    hits = before[-1]
+    n = 0
+    while f"$m{n}" in ctx.local_slots:
+        n += 1
+    slot = ctx.local_slot(f"$m{n}")
+    ctx.emit(Op.ST_LOCAL, (ctx.emit_const(0), slot))
+    many = _op(ctx, Op.CMP_LT, ctx.emit_const(1), hits)
+    one = ctx.emit(Op.BRZ, (many, 0))     # at most one hit: k stays 0
+    k = ctx.new_reg()
+    emit_import(ctx, "urandom_range", BUILTIN_URANDOM_RANGE, k,
+                [ctx.emit_const(0), _op(ctx, Op.SUB, hits, ctx.emit_const(1))],
+                INSTR_F_HAS_RET, loc=getattr(s, "loc", None))
+    ctx.emit(Op.ST_LOCAL, (k, slot))
+    _patch_target(ctx, one, len(ctx.code))
+    k = ctx.new_reg()
+    ctx.emit(Op.LD_LOCAL, (k, slot))
+    end_jumps = []
+    for case, p, b in zip(cases, preds, before):
+        take = _op(ctx, Op.AND, p, _op(ctx, Op.CMP_EQ, b, k))
+        miss = ctx.emit(Op.BRZ, (take, 0))
+        ctx.scope_enter(getattr(case, "scope", None))
+        _lower_body(ctx, case.body)
+        end_jumps.append(ctx.emit(Op.BR, (0,)))
+        _patch_target(ctx, miss, len(ctx.code))
     if default is not None:
         ctx.scope_enter(getattr(default, "scope", None))
         _lower_body(ctx, default.body)

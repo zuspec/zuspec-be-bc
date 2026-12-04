@@ -215,6 +215,20 @@ pyhdl-if `ZspRtBcPy.set_ret`) before `complete`, whose `data` a struct
 result ignores. Fields are staged one call each because Verilator 5.052
 cannot compile an open array in a DPI import.
 
+**Output arguments (FN-IMPORT.4).** An import with `output` or `inout`
+parameters (LRM 20.4.1 d/e) is answered the way a struct result is: one
+value per item, the scalar result first (when the import is not void),
+then each `output`/`inout` argument's value in parameter order. The host
+receives every argument's value on entry (an `output` argument's is
+whatever the variable held). The `IMPORT` carries that count in `imm` bits
+8–15, and bc stores each value back into its argument after the call. The
+image's `imports` metadata lists the answer's `(width, signed)` in
+`ret_types` and the argument indices in `out_at`. No new field: a host
+that answers struct results answers these, and a void import with a single
+`output` is answered with one value (on SV, through the usual `ret`).
+bc refuses an `output`/`inout` struct or string argument, and one on an
+import that returns a struct or string.
+
 **String arguments (F6.3a).** bc makes no string at run time: every string
 value is an index into the image's model-string table (the message string
 table's first `n_model_strings` entries). A string argument of an import

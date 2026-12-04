@@ -44,6 +44,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 AUTO_BIN_MAX = 64
 #: the most values an array bin may enumerate
 MAX_ARRAY_VALUES = 1 << 16
+#: the most value combinations a cross ``with`` bin may enumerate
+MAX_CROSS_VALUES = 1 << 20
 
 
 class CovError(ValueError):
@@ -121,20 +123,65 @@ class _Point:
             "auto_bin_max", AUTO_BIN_MAX)) or AUTO_BIN_MAX
         #: (bin name, kind, value -> bool)
         self.bins: List[Tuple[str, str, Any]] = []
+        #: bin name -> the (lo, hi) ranges its values lie in
+        self.spans: Dict[str, List[Tuple[int, int]]] = {}
         self.default: Optional[str] = None
+        #: bins whose spans hold exactly their values (no ``with`` to filter)
+        exact = set()
         for b in d.get("bins", ()):
             kind = b.get("kind", "bins")
             if kind == "default":
                 self.default = b["name"]
                 continue
             if b.get("array"):
+                n = len(self.bins)
                 self._array(b, kind)
+                exact.update(n2 for n2, _, _ in self.bins[n:])
             else:
                 self.bins.append((b["name"], kind, self._test(b)))
-        if not any(k == "bins" for _, k, _ in self.bins):
+                self.spans[b["name"]] = self._ranges(b)
+                if b.get("with") is None:
+                    exact.add(b["name"])
+        declared = any(k == "bins" for _, k, _ in self.bins)
+        self._drop_empty(exact)
+        if not declared:
             self._auto()
 
+    def _drop_empty(self, exact) -> None:
+        """Leave out each ``bins`` bin with no values left once ignore and
+        illegal values are removed: empty bins are excluded from coverage
+        (LRM 18.3.5, 18.3.6)."""
+        out = [r for n, k, _ in self.bins if k != "bins" and n in exact
+               for r in self.spans[n]]
+        out.sort()
+        merged: List[List[int]] = []
+        for lo, hi in out:
+            if merged and lo <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+
+        def covered(lo, hi):
+            return any(m[0] <= lo and hi <= m[1] for m in merged)
+
+        def empty(n):
+            rs = self.spans[n]
+            if all(covered(lo, hi) for lo, hi in rs):
+                return True
+            if sum(hi - lo + 1 for lo, hi in rs) > MAX_ARRAY_VALUES:
+                return False
+            return not any(n in self.hit(v)
+                           for lo, hi in rs for v in range(lo, hi + 1))
+
+        gone = {n for n, k, _ in self.bins if k == "bins" and empty(n)}
+        self.bins = [b for b in self.bins if b[0] not in gone]
+        for n in gone:
+            del self.spans[n]
+
     def _ranges(self, b) -> List[Tuple[int, int]]:
+        if b.get("empty"):
+            # every value was outside the coverpoint's type (LRM 18.3.7)
+            return []
         vals = b.get("values") or [[None, None]]
         out = []
         for v in vals:
@@ -157,27 +204,30 @@ class _Point:
         if sum(max(0, hi - lo + 1) for lo, hi in rs) > MAX_ARRAY_VALUES:
             raise CovError(f"coverpoint {self.name!r} bin {b['name']!r}: more "
                            f"than {MAX_ARRAY_VALUES} values for an array bin")
-        vals = list(dict.fromkeys(v for lo, hi in rs for v in range(lo, hi + 1)
-                                  if w(v)))
+        vals = [v for lo, hi in rs for v in range(lo, hi + 1) if w(v)]
         n = b.get("size")
         if n is None:
-            for v in vals:
+            for v in dict.fromkeys(vals):
                 self.bins.append((f"{b['name']}[{v}]", kind, (lambda x, v=v: x == v)))
+                self.spans[f"{b['name']}[{v}]"] = [(v, v)]
             return
         per = max(1, len(vals) // n) if n else 1
         for i in range(n):
             part = set(vals[i * per:] if i == n - 1 else vals[i * per:(i + 1) * per])
             self.bins.append((f"{b['name']}[{i}]", kind, (lambda x, s=part: x in s)))
+            self.spans[f"{b['name']}[{i}]"] = [(v, v) for v in sorted(part)]
 
     def _auto(self) -> None:
         if self.items:
             for n, v in self.items:
                 self.bins.append((f"auto[{n}]", "bins", (lambda x, v=v: x == v)))
+                self.spans[f"auto[{n}]"] = [(v, v)]
             return
         size = self.hi - self.lo + 1
         if size <= self.auto_bin_max:
             for v in range(self.lo, self.hi + 1):
                 self.bins.append((f"auto[{v}]", "bins", (lambda x, v=v: x == v)))
+                self.spans[f"auto[{v}]"] = [(v, v)]
             return
         per = size // self.auto_bin_max
         for i in range(self.auto_bin_max):
@@ -185,6 +235,22 @@ class _Point:
             hi = self.hi if i == self.auto_bin_max - 1 else lo + per - 1
             self.bins.append((f"auto[{lo}:{hi}]", "bins",
                               (lambda x, lo=lo, hi=hi: lo <= x <= hi)))
+            self.spans[f"auto[{lo}:{hi}]"] = [(lo, hi)]
+
+    def counted(self) -> Dict[int, Tuple[str, ...]]:
+        """Each value some ``bins`` bin holds -> the bins a sample of it
+        counts in (as ``hit`` gives them)."""
+        rs = sorted(r for n, k, _ in self.bins if k == "bins"
+                    for r in self.spans[n])
+        out: Dict[int, Tuple[str, ...]] = {}
+        nxt = None
+        for lo, hi in rs:
+            for v in range(lo if nxt is None else max(lo, nxt), hi + 1):
+                h = tuple(n for n in self.hit(v) if n in self.spans)
+                if h and all(k == "bins" for n2, k, _ in self.bins if n2 in h):
+                    out[v] = h
+            nxt = hi + 1 if nxt is None else max(nxt, hi + 1)
+        return out
 
     def names(self) -> List[Tuple[str, str]]:
         out = [(n, k) for n, k, _ in self.bins]
@@ -217,8 +283,43 @@ class Binner:
             cps = [by[n] for n in x["coverpoints"]]
             auto = ["<" + ",".join(c) + ">" for c in itertools.product(
                 *[[n for n, k, _ in p.bins if k == "bins"] for p in cps])]
-            self.crosses.append((x, cps, auto))
+            sel = self._selected(x, cps, auto)
+            taken = set().union(*sel.values()) if sel else set()
+            auto = [n for n in auto if n not in taken]
+            self.crosses.append((x, cps, auto, sel))
         self.report = self.empty()
+
+    @staticmethod
+    def _selected(x, cps, auto) -> Dict[str, set]:
+        """User cross bin name -> the products (``<b1,b2>``) it selects:
+        those with some value tuple in their bins that makes its ``with``
+        true (LRM 15.4.3)."""
+        bins = x.get("bins", ())
+        if not bins:
+            return {}
+        out = {b["name"]: set() for b in bins}
+        if all(b.get("select") is None for b in bins):
+            return {n: set(auto) for n in out}
+        vals = [p.counted() for p in cps]
+        total = 1
+        for v in vals:
+            total *= len(v)
+        if total > MAX_CROSS_VALUES:
+            b = next(b for b in bins if b.get("select") is not None)
+            raise CovError(f"cross {x['name']!r} bin {b['name']!r}: more than "
+                           f"{MAX_CROSS_VALUES} value combinations to select "
+                           f"its coverpoint bins")
+        names = [p.name for p in cps]
+        for tup in itertools.product(*[list(v.items()) for v in vals]):
+            env = {n: v for n, (v, _) in zip(names, tup)}
+            prods = None
+            for b in bins:
+                if b.get("select") is None or eval_expr(b["select"], env):
+                    if prods is None:
+                        prods = ["<" + ",".join(c) + ">" for c in
+                                 itertools.product(*[h for _, h in tup])]
+                    out[b["name"]].update(prods)
+        return out
 
     def empty(self) -> Dict[str, Any]:
         """The report with every bin at 0."""
@@ -231,7 +332,7 @@ class Binner:
             if d.get("options"):
                 cps[d["name"]]["options"] = dict(d["options"])
         xs = {}
-        for x, cps_, auto in self.crosses:
+        for x, cps_, auto, _ in self.crosses:
             sel = [(b["name"], b.get("kind", "bins")) for b in x.get("bins", ())]
             xs[x["name"]] = {"coverpoints": list(x["coverpoints"]),
                              "bins": {n: 0 for n in auto + [n for n, _ in sel]},
@@ -258,22 +359,20 @@ class Binner:
             hits[p.name] = p.hit(v) if on else None
             for n in hits[p.name] or ():
                 r["coverpoints"][p.name]["bins"][n] += 1
-        for x, cps, _ in self.crosses:
+        for x, cps, _, sel in self.crosses:
             on = regs.pop(0) if x.get("iff") else 1
             if not on or any(hits[p.name] is None for p in cps):
                 continue
             xr = r["crosses"][x["name"]]
-            selected = False
-            for b in x.get("bins", ()):
-                if b.get("select") is None or eval_expr(b["select"], vals):
-                    xr["bins"][b["name"]] += 1
-                    selected = True
-            if selected:
-                continue
             per = [[n for n in hits[p.name] if n not in
                     r["coverpoints"][p.name]["kinds"]] for p in cps]
-            for c in itertools.product(*per):
-                xr["bins"]["<" + ",".join(c) + ">"] += 1
+            prods = ["<" + ",".join(c) + ">" for c in itertools.product(*per)]
+            for n, ps in sel.items():
+                if any(c in ps for c in prods):
+                    xr["bins"][n] += 1
+            for c in prods:
+                if c in xr["bins"] and c not in sel:
+                    xr["bins"][c] += 1
 
 
 def bin_samples(covgs: Sequence[Dict[str, Any]],

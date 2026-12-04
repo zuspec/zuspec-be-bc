@@ -91,24 +91,47 @@ inferred is decided at compile time; which one runs is decided at run time.
   an action already on the chain is not a candidate again. A traversal whose
   input has producers but no viable chain is a located compile error
   (`FlowProblem` kind `infer`, "no inference chain can feed input ...";
-  corpus `neg.flow.infer_limit`). `action_tree.py` `_infer_nodes` then adds
-  one hidden node per candidate (`ScActionNode.inferred_for`, path
-  `<consumer>.<ref>$infer<k>`) with `INFER` scope constraints tying its
-  output to the consumer's input, so the pair is solved jointly. The pick
-  records them (`ScBufferPick.infer_nodes`; `state_infer`, `stream_infer`
-  on the node).
+  corpus `neg.flow.infer_limit`). Since G4d (dv-solve
+  `docs/design/scenario-shapes-design.md` §5.2a-d) the planner's candidates
+  are used only for state inputs and for these checks; a buffer input or a
+  stream no activity partners is fed through SHAPES (`shapes.py`, one per
+  action type and component instance, projected onto its ports).
+  `action_tree.py` `_shape_nodes` adds one hidden node per shape that may
+  take part, at any depth (path `<consumer>.<ref>$shape<k>`;
+  `tree.shape_nodes`), recorded as the pick's `ScBufferPick.infer_nodes`
+  or in `tree.stream_shapes`. A state input keeps one hidden node per
+  writer (`$infer<k>`, `state_infer`), with `INFER` scope constraints tying
+  its output to the reader's input.
 - **Choice (be-bc).** A hidden node's constraints are in force only while it
   is turned on (`Activation.infer_on`). At a consumer's solve, when no object
-  already in the pool fits, `Activation._infer_next` turns on the next untried
-  candidate in seeded order and `ops_orch._run_inferred` runs it before the
-  consumer (a stream partner starts with it instead). If the consumer still
-  cannot solve, the next candidate is tried (chronological retry, bounded by
-  the candidate count); none left is `ScopeUnsatError` naming the tried
-  candidates, or "no action can be inferred to produce one".
+  already in the pool fits, `interp/shape_infer.py` solves an ARRANGEMENT
+  (`dv_solve.arrange`): the consumer's cone with its input a demand and each
+  shape a template, grown, shortest chains first, until every demand is
+  served by an instance or a pool object. A consumer whose component
+  instance is a choice is arranged for one candidate instance at a time.
+  The instances then run producers first, each through
+  `ops_orch._run_inferred` with its matched leaves pinned; a stream
+  partner starts with its owner. No arrangement is `ScopeUnsatError`
+  naming the candidates and whether none can serve at any depth or the
+  limit (1,024 instances) was passed. A state writer is chosen by the
+  chain planner (`state_chain.py`), else by `Activation._infer_next`'s
+  probe in seeded order (chronological retry).
 - **atomic (11.3.7).** Nothing is inferred inside an `atomic` block: at its
   `SCOPE_ENTER`, `Activation.atomic_infer` runs the producers its members will
   need before the block; one that cannot be fed there fails with "no action
   is inferred inside an atomic block (11.3.7)".
+- **parallel (G5).** An inferred action may run anywhere before its
+  consumer (LRM 3.1 p. 57), so before a `parallel` too. At the
+  `SCOPE_ENTER` of a parallel whose branches lock the same pools, once the
+  footprints are dealt, `Activation.par_infer` asks each traversal in a
+  branch that no completed object feeds, and whose shape candidates lock
+  a shared pool, whether its arrangement can be made in its branch (a dry
+  arrangement against the branch's footprint). If not, it is arranged with
+  the parallel's footprints set aside, and its producers run before the
+  parallel, the block entered again after each, as for `atomic`. A
+  producer so run (`Activation.hoisted`) is held to no footprint of that
+  parallel. A traversal whose arrangement can be made in its branch keeps
+  it there.
 - **select.** `Activation.select_blocked` drops, at choice time, a branch
   whose first traversal can neither pick an object nor infer one; all
   blocked and no `allow_none` is `VMError` "select: no branch can run".
@@ -116,8 +139,11 @@ inferred is decided at compile time; which one runs is decided at run time.
   id it serves; it is in the trace's action-start detail, `bench_report`
   in-flight entries, the debugger's thread list and the attribution line.
   In the realised plan it is an ordinary occurrence.
-- **C engine.** rt-eng never turns an `INFER` constraint on
-  (`zbc_interp.c`); models that need inference run on pyvm until M14.
+- **Images and the C engine.** rt-eng never turns an `INFER` constraint on
+  (`zbc_interp.c`); models that need inference run on pyvm until M14. An
+  image carries the shapes and their templates (scenario-shapes G7,
+  `zbc_act.shape0`), so pyvm infers from one as in memory; rt-eng refuses
+  at load an image whose shapes partner a stream.
 
 
 ## The realised plan: `PlanLog` and `pss-plan` 1.0

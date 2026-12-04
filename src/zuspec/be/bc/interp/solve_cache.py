@@ -30,11 +30,26 @@ outcome; what changes is that giving up is a located :class:`SolveBudgetError`
 default on purpose: it is not a total budget, and a large one turns restarts
 off, which makes heavy-tailed problems slower rather than bounded.
 
-**Learning first.** Each solve first runs a short clause-learning search
-(``use_lcg``, ``lcg_restarts`` restarts) and keeps its solution if it finds
-one; otherwise the plain search settles it under the full budget (see
-:meth:`SolveCache.solve`). On the benchmark IO problems this is 2-6x faster
-overall than the plain search alone (nvme-bench plan §5).
+**Learning first.** Each solve first runs a clause-learning search
+(``use_lcg``, ``lcg_restarts`` restarts). Its answer is final when it finds
+a solution or proves there is none; only when it gives up does the plain
+search settle the solve, from the same state under the full budget (see
+:meth:`SolveCache.solve`). The two are complementary: on the benchmark IO
+problems learning is 2-6x faster overall (nvme-bench plan §5) and refutes
+what the plain search cannot, while on a wide all-different (70 locks of a
+pool of 100, ``test_bc_resource_arrays.py``) it thrashes and the plain
+search answers at once.
+
+A learning search's "no solution" used to be confirmed by the plain search
+too, while dv-solve's clause learning could be unsound (nvme-bench plan §5).
+dv-solve's soundness campaign has since fixed every known false UNSAT and
+checks learnt clauses in CI, and the confirmation cost the plain search's
+refutation, which it often cannot make: inference probes chains of writers
+too short to reach a state, each one UNSAT, and the run ended in a
+:class:`SolveBudgetError` (pssc ``docs/design/inference-scaling-report.md``).
+Which engine runs when belongs in dv-solve (dv-solve
+``docs/design/growing-problems-design.md``); this is the interim policy, and
+rt-eng's ``zbc_solver.c`` follows it step for step.
 """
 
 from __future__ import annotations
@@ -54,7 +69,12 @@ DEFAULT_MAX_RESTARTS = 10_000
 #: Learn clauses from conflicts (dv-solve's lazy clause generation) first.
 DEFAULT_USE_LCG = True
 #: Restarts the learning search gets before the plain search takes over.
-DEFAULT_LCG_RESTARTS = 5
+#: Measured (pssc ``bench/infer_power``, 2026-11-30): 5 left a 4-domain
+#: power-state chain of 8 to the plain search, 26 s a run; from 20 it is
+#: 0.14 s. Past 20 the problems learning cannot do pay for it before the
+#: plain search answers: ``test_bc_resource_arrays.py`` takes 23 s at 5,
+#: 25 s at 20, 51 s at 100 and 184 s at 1000.
+DEFAULT_LCG_RESTARTS = 20
 
 
 class SolveBudgetError(VMError):
@@ -86,7 +106,7 @@ class SolveCache:
         #: dv-solve's fair decision tie-break (D-B7). It changes the values
         #: a seed gives, so it is off unless asked for.
         self.fair_pick = fair_pick
-        #: solves LCG could not finish, settled by the confirming plain solve
+        #: solves the learning search gave up on, settled by the plain search
         self.lcg_retries = 0
         self._ctxs: "collections.OrderedDict[bytes, object]" = collections.OrderedDict()
         #: problems compiled, and solves that reused a compiled problem
@@ -134,25 +154,28 @@ class SolveCache:
     def solve(self, ctx, seed: int) -> int:
         """``ctx.solve`` under this cache's budget.
 
-        With ``use_lcg``, a solve is first a short search that learns clauses
-        from its conflicts and backjumps (``lcg_restarts`` restarts): on this
-        kind of problem it is usually far faster than chronological search,
-        and on the rest it gives up quickly. A solution it finds is kept
-        (every constraint holds on it). Anything else -- it gave up, or it
-        claims there is no solution -- is settled by the plain search from the
-        same state, under the full ``max_restarts`` budget. Both steps are
-        deterministic in the seed, so a run is still reproducible and a
-        reused context still answers as a fresh one.
+        With ``use_lcg``, a solve is first a search that learns clauses from
+        its conflicts and backjumps (``lcg_restarts`` restarts). A solution
+        it finds is kept (every constraint holds on it), and so is its proof
+        that there is none. If it gives up, the plain search settles the
+        solve from the same state under the full ``max_restarts`` budget.
+        Both steps are deterministic in the seed, so a run is still
+        reproducible and a reused context still answers as a fresh one.
+
+        A problem with soft constraints takes the plain search only: dv-solve
+        relaxes a soft by rewinding to the innermost checkpoint, so the one
+        the two steps need, taken after the pins, would keep a pin's
+        conflict with a soft and the solve would be unsat (pssc 4f, CS.45).
         """
         self.solves += 1
         fair = self.fair_pick
-        if not self.use_lcg:
+        if not self.use_lcg or getattr(ctx, "pssc_soft", False):
             return ctx.solve(seed=seed, max_restarts=self.max_restarts, fair_pick=fair)
-        from dv_solve.ctx import SOLVE_OK
+        from dv_solve.ctx import SOLVE_TIMEOUT
         cp = ctx.checkpoint()
         rc = ctx.solve(seed=seed, max_restarts=self.lcg_restarts, use_lcg=True,
                        fair_pick=fair)
-        if rc == SOLVE_OK:
+        if rc != SOLVE_TIMEOUT:
             return rc                  # the session's restore pops `cp`
         ctx.restore(cp)
         self.lcg_retries += 1
@@ -179,6 +202,10 @@ class SolveCache:
                 if rc == -2:
                     raise CompileUnsatError("constraints unsat")
                 raise RuntimeError("dv-solve add_constraint failed (%d)" % rc)
+        # A soft constraint is only ever in a whole blob (its first part)
+        from dv_solve.problem import _ProblemHeader
+        hdr = _ProblemHeader.from_buffer_copy(parts[0][:ctypes.sizeof(_ProblemHeader)])
+        ctx.pssc_soft = hdr.n_softs > 0
         self.compiles += 1
         return ctx
 

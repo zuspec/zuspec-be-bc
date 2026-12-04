@@ -31,7 +31,9 @@ coverpoint per parameter and ``result`` (attribute ``pssunit.type``) and a
 PSS covergroups (F4.5c, :mod:`.covergroup`) go under their enclosing
 type's component instance, named without the component prefix (``A::cs``
 for ``pss_top::A::cs``; attributes ``pssunit.kind=covergroup``,
-``pssunit.name``, ``pssunit.samples``): a coverpoint per coverpoint and a
+``pssunit.name``, ``pssunit.samples``, and ``pssunit.type`` for an
+instance of a covergroup type; a per-instance collection ``entry.a1.cg``
+goes under its type's component, LRM 18.7.2): a coverpoint per coverpoint and a
 ``CROSS`` per cross. A bin is a ``CVGBIN``, or by kind a ``DEFAULTBIN``,
 ``IGNOREBIN`` or ``ILLEGALBIN``; an automatic cross bin is named by its
 points' bins (``<lo,z>``).
@@ -272,15 +274,22 @@ _BIN_KIND = {"default": CoverTypeT.DEFAULTBIN, "ignore": CoverTypeT.IGNOREBIN,
 
 def _covergroups(cgs: Dict[str, Any], comp, unit, cover) -> None:
     for name, g in sorted(cgs.items()):
-        ctype = comp(name.rpartition("::")[0] or name)
+        # a per-instance collection (``entry.a1.cg``) goes under its
+        # type's component, named by its instance path
+        tname = g.get("type") if "::" not in name else None
+        ctype = comp((tname or name).rpartition("::")[0] or name)
         short = name[len(ctype) + 2:] if name.startswith(ctype + "::") else name
         cg = unit(ctype, None).createCovergroup(short, None, 1, SourceT.OTHER)
         cg.setAttribute("pssunit.kind", "covergroup")
         cg.setAttribute("pssunit.name", name)
+        if g.get("type"):
+            cg.setAttribute("pssunit.type", g["type"])
         cg.setAttribute("pssunit.samples", str(g["samples"]))
         for k in ("weight", "goal", "at_least"):
             if k in (g.get("options") or {}):
                 cg.setAttribute(f"pssunit.{k}", str(g["options"][k]))
+        if (g.get("options") or {}).get("name"):
+            cg.setAttribute("pssunit.label", g["options"]["name"])
         cps: Dict[str, Any] = {}
         for key in ("coverpoints", "crosses"):
             for pn, p in g[key].items():

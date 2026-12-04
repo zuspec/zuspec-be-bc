@@ -35,7 +35,7 @@ from ..model import (Op, INSTR_F_BLOCKING, INSTR_F_HAS_RET, INSTR_F_NODE, INSTR_
                      BUILTIN_FILE_OPEN, BUILTIN_FILE_CLOSE, BUILTIN_FILE_EXISTS,
                      BUILTIN_FILE_WRITE, BUILTIN_URANDOM, BUILTIN_URANDOM_RANGE,
                      BUILTIN_FILE_READ, BUILTIN_FILE_READ_LINES,
-                     BUILTIN_FILE_WRITE_LINES, BUILTIN_READ, BUILTIN_WRITE,
+                     BUILTIN_FILE_WRITE_LINES, BUILTIN_FORMAT, BUILTIN_READ, BUILTIN_WRITE,
                      HEAPK_LIST, HEAP_CELL_STR)
 
 _MEM_READ = {v: k for k, v in BUILTIN_READ.items()}
@@ -355,7 +355,7 @@ def _builtin(vm, frame, fn_id, args, ins=None, m=0):
         from ..determinism import urandom_range
         return urandom_range(frame.seed, args[0], args[1])
     if fn_id in (BUILTIN_MESSAGE, BUILTIN_PRINT, BUILTIN_ERROR_MSG, BUILTIN_FATAL_MSG,
-                 BUILTIN_FILE_WRITE):
+                 BUILTIN_FILE_WRITE, BUILTIN_FORMAT):
         entry = vm.model.messages[args[0]]
         vals = [frame.locals[s] for s in entry["slots"]]
         if fn_id == BUILTIN_MESSAGE and vals[0] > vm.verbosity:
@@ -365,6 +365,8 @@ def _builtin(vm, frame, fn_id, args, ins=None, m=0):
                                   HeapStrings(vm.heap))
         except ValueError as e:
             raise VMError(f"message(): {e}")
+        if fn_id == BUILTIN_FORMAT:        # 21.1.2: print()'s text, as a string
+            return vm.heap.new_str(line.encode())
         if fn_id == BUILTIN_FILE_WRITE:    # as written: no newline (24.2)
             f = _file(vm, vals[0])
             if "r" in f.mode:
@@ -443,6 +445,11 @@ def _op_solve(vm, frame, ins):
     else:
         backend = vm.solve_backend
     pins, frame.pins = frame.pins, None
+    # A procedural problem whose variables are all fields is the check of
+    # the action's constraints after its body (lower/driver.py
+    # ``_with_body_check``): it writes nothing and records no solve.
+    check = (problem.procedural and problem.input_slots
+             and len(problem.input_slots) == len(problem.var_names))
     if problem.input_slots and frame.obj is not None:
         # Non-rand fields the constraints read hold their current values.
         pins = dict(pins or {})
@@ -472,10 +479,17 @@ def _op_solve(vm, frame, ins):
         else:
             solved = backend.randomize(frame.obj, problem, seed)
     except (SolveBudgetError, SolveUnsatError) as e:
-        what = "randomize in" if problem.procedural else "solving"
-        err = type(e)("%s %r: %s" % (what, frame.coro.name, e))
+        what = ("after the body of" if check else
+                "randomize in" if problem.procedural else "solving")
+        msg = str(e)
+        if check:
+            msg = msg.replace("no values satisfy its constraints",
+                              "its constraints no longer hold")
+        err = type(e)("%s %r: %s" % (what, frame.coro.name, msg))
         err.core = getattr(e, "core", [])
         raise err from None
+    if check:
+        return CONTINUE
     if problem.procedural:
         # `randomize x with {...}` (F3.7): the statement's stores move the
         # values; nothing is committed to the action's node.
@@ -497,6 +511,8 @@ def _op_solve(vm, frame, ins):
             name = problem.var_names[var_id]
             if name in solved:
                 frame.obj.set_field(frame.base + slot, solved[name])
+                if frame.act is not None:
+                    frame.act.dirty.append(frame.base + slot)
     elif frame.obj is not None:
         for field, var_id in problem.writeback.items():
             name = problem.var_names[var_id]
@@ -538,6 +554,15 @@ def _op_cov_sample(vm, frame, ins):
     them against the image's COVG description is the coverage service's job
     (F4.5). A watched coroutine raises a ``cov`` event (F4.6)."""
     cid, n = ins.args[0], ins.args[1]
+    if vm.cov_inst and frame.act is not None:
+        # a per-instance covergroup at a named tree node collects there
+        cid = vm.cov_inst.get((frame.act.t.nodes[0].type_qname, frame.node, cid),
+                              cid)
+    if vm.cov_pool and frame.act is not None:
+        # a per-instance flow or resource object covergroup: its pool's
+        at = vm.cov_pool.get((frame.act.t.nodes[0].type_qname, frame.node, cid))
+        if at:
+            cid = at[None] if None in at else at.get(frame.comp, cid)
     vals = list(frame.staged[:n]) + [0] * (n - len(frame.staged))
     frame.staged = []
     vm.cov_samples.append((cid, vals))
@@ -648,6 +673,10 @@ def _op_solve_node(vm, frame, ins):
     """Solve the frame's node in its cone (P1-D2), or -- a node in no cone --
     as SOLVE would (P1-D3)."""
     act = frame.act
+    if act is not None and frame.node not in act.t.cone_of:
+        # a node in no cone (the root alone) still runs no entry a
+        # FlowProblem stops
+        act.refuse_problems()
     if act is not None and frame.node in act.t.cone_of:
         if act.state_wait(frame.node, frame.comp, frame):
             # M9a9d: a traversal of a state pool it references runs; this
@@ -747,6 +776,13 @@ def _op_scope_enter(vm, frame, ins):
             # M9a7: what the atomic block needs inferred runs before it
             # (11.3.7); then the block is entered again
             p = act.atomic_infer(scope, frame.seed.next_raw(), frame.comp)
+            if p is not None:
+                return _run_inferred(vm, frame, ins, p)
+        if scope in act.t.par or act._same_obj_cands(scope):
+            # G5: what a branch cannot have inferred in it runs before the
+            # parallel (1e: or what inputs tied by `==` share); then the
+            # block is entered again
+            p = act.par_infer(scope, frame.seed.next_raw(), frame.comp)
             if p is not None:
                 return _run_inferred(vm, frame, ins, p)
     return CONTINUE

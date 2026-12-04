@@ -49,6 +49,9 @@ member of a cone of the activation, the node is solved in that cone instead:
    - an activity constraint holds while its block is;
    - a `with` holds at its own traversal, as lookahead before it, and after
      it while the values it chose stand.
+   - a flow tie (kind FLOW: a reader's state input, `prev` or picked
+     buffer is its producer's output; pssc `docs/design/cut-points.md` §8
+     step 6) holds until its reader, its owner, is solved.
 2. **Pinned** — committed values, and non-rand values: the object's value for
    a node that has started, otherwise the attribute's constant initial value.
 3. **Free** — the node's own rand values, and the rand values of live nodes
@@ -58,17 +61,82 @@ member of a cone of the activation, the node is solved in that cone instead:
    When the node chooses its component instance, the frame then runs in the
    instance chosen ([components.md](components.md)).
 
+If no values satisfy the constraints in force and a flow tie is among
+them, the ties in force are dropped until their readers are solved, and the
+solve is made again without them. The reader may then infer a producer, as
+it did before ties.
+
 If no values satisfy the constraints in force, the run fails with an error
 naming the traversal, the constraints in force and the pinned values. There is
-no fallback.
+no fallback. When the problem's constraints are at hand (not an image's), the
+error also gives a minimal conflict (`unsat_core.explain`): each constraint
+with its traversal, text and line, then the pinned values the conflict needs
+("given `#0.a.lvl=0`"). With no such values, the conflict is in the model
+whatever was chosen before. An inference failure adds its cause
+(pssc `docs/design/inference-debug.md`):
 
-**The cone's last solution.** A solve finds values for every variable of the
-cone, and the cone keeps them as its witness, with the constraints that were
-in force and the variables that were free. Step 4 takes the node's values
-from the witness instead of solving when all of these hold:
+- a buffer input no arrangement of shapes can feed: the shapes that may
+  take part, and whether none can serve at any depth or the limit of
+  inferred actions was passed (no conflict is named yet);
+- a state input no chain of writers reaches (`StateChains.why`): the values
+  each state field reaches, and for each writer a reachable state it has no
+  step from, with the constraints of its own that block it there. If the
+  planner did not apply, or stopped past `MAX_STATES`/`MAX_EDGES`, the error
+  says so.
 
-- every value pinned in step 2 equals the witness's value;
-- the constraints in force are among those the witness satisfied;
+A state input's current object and a picked buffer object are pinned. Where
+no flow tie held, the traversal that output the object chose it without
+lookahead to this node's constraints on it: an inexact cut (pssc
+`docs/design/cut-points.md` §3; `pssc cuts` lists each one). When the
+conflict needs such a value, the error names that traversal: the one that
+output the state's current object, or each completed one that output to
+the buffer's pools.
+
+**The slice.** With `ActivationTable.slicing` set, the default, step 4
+solves only the part of the cone the node needs (pssc
+`docs/design/cut-points.md` §8 steps 4 and 6b, K1). A slice draws other
+values than the whole cone on the same seed. A table read from an image
+and the native engine cannot slice yet and solve whole cones, so an
+in-memory run equals theirs only with `slicing` off (owner ruling,
+2026-12-01: the native engine is aligned once it is finished).
+
+- The node's own variables are in the slice.
+- So is every constraint in force that reads a variable in the slice, with
+  its variables.
+- The slice extends past a variable only if it is free. A pinned value
+  (committed, non-rand, the current state) is an input to the slice, and
+  nothing beyond it can change what the node may take.
+- A node the slice reaches through a free variable brings its other
+  variables too, so the solution can serve that node's own solve later.
+  Its pinned variables lead no further.
+
+A slice with no solution means the cone has none either. The solve then
+falls back to the whole cone, which gives the error and inference above.
+Pins and in-force tests are evaluated only for what the slice reaches.
+A node's last slice is remembered (up to `MEMO_SLICE`) and taken again
+when the same constraints are in force and the same variables are
+pinned. A cone tied to a committed hub, or to the committed results of
+the traversal before, therefore costs a slice of constant size per
+traversal however large it is.
+
+The whole cone is still solved for:
+- a node with a buffer pick or an address claim;
+- a run with bounds;
+- a stream partnered through shapes;
+- a cone that reads a list;
+- a table read from an image, which keeps no constraint IR.
+
+
+**The cone's last solution.** A solve finds values for every variable of
+the cone, or of the slice, and the cone keeps them as its witness, with
+the constraints that were in force and the variables that were free. Step 4
+takes the node's values from the witness instead of solving when all of
+these hold:
+
+- every value pinned in step 2 equals the witness's value (of a slice:
+  every pinned value the slice reads);
+- the constraints in force (of a slice: the slice's) are among those the
+  witness satisfied;
 - every variable of the node that is free now was free in the witness's
   solve;
 - the node has not taken values from this witness already.
@@ -80,6 +148,33 @@ pinned there. A loop iteration therefore never repeats the values of the
 iteration before. No seed is drawn beyond the one step 4 always draws.
 `ActivationTable.reuse = False` solves every traversal; that is for
 comparison only.
+
+**Without the walk.** Finding the slice costs the part of the cone it
+crosses, so a traversal first asks whether the witness surely serves it
+(pssc `docs/design/cut-points.md` §8 step 6c). It does when all of these
+hold, and the node then takes its values as above, without the walk:
+
+- since the witness's solve, no block has been entered, no node that held
+  values or had started has been reset, and no tie has been untied; the
+  inferred nodes running, the planned chain steps and the untied ties are
+  the same sets;
+- every write to the object since then (`ST_FIELD`, a `SOLVE` write-back,
+  a state copy, a pick, an address, a uid), checked before each solve,
+  left each value it pinned or chose that is pinned now unchanged. A write
+  that changed one drops the witness, and so does a node of the cone
+  committed with values not taken from it;
+- the node's own pinned values (its state input, a loop index) and the
+  component attributes the witness read equal its values;
+- the node has not taken values from this witness, and each of its free
+  variables was free in the witness's solve.
+
+Then no constraint has come into force and no variable has become free,
+so the node's slice is a part of the witness's, pinned to its values, and
+the walk would reuse the witness too. A cone with a resource's busy word
+or attribute, or a list, always walks. `ActivationTable.fast = False`
+always walks; `check_fast` (or `ZSP_BC_CHECK_FAST=1`) walks after each
+such reuse and requires that the walk reuses the witness as well. Both
+are for testing only.
 
 **Calibration only.** When the tree's `lookahead` is false
 (`PSSToScenarioPass(lookahead=False)`), step 1 also drops every constraint
@@ -102,6 +197,16 @@ writer stores it in the `ACT` section (kind 27; P4.10a). A reader rebuilds it as
 solves from the dv-solve blobs the section carries, so a model read from an
 image runs the same table as the one that wrote it. The section is absent when
 no coroutine has an activity.
+
+An activation that infers through shapes has a shape section (`zbc_act.shape0`,
+an index into the section's u32 lists; scenario-shapes G7): the streams
+partnered through shapes, the shapes a run reads (ports and candidates, not
+their constraints), each shape node's template as a dv-solve blob built when
+the image is written (`shape_infer.shape_template`), and its consumers' cones'
+read sets. A template leaves each component attribute it reads a variable; the
+arrangement fixes it to the attribute's value in the instance arranged for.
+The reader rebuilds `tree.shapes` (`ImageShapes`) and the shape tables, so a
+run from an image arranges as one in memory does.
 
 ### The `ACT` section
 
@@ -128,7 +233,7 @@ and `n_<x>`.
 | `zbc_actsite` | 16 | a traversal site: `owner` node, `target` node, `scope` |
 | `zbc_actcone` | 40 | a solve cone: `id`, its nodes, variables and constraints, and `base_off`/`base_size`, the dv-solve blob of its variables |
 | `zbc_actvar` | 48 | a cone variable: `name`, `node`, `slot`, `width`, `flags` (1 signed, 2 rand, 4 busy_lock), `comp_read`, loop-local binding (`loop_local`, `loop_node`, `loop0`), `live_from`, `busy_pool`, `pick` |
-| `zbc_actcon` | 40 | a cone constraint: `kind` (0 type, 1 activity, 2 with, 3 comp), `owner`, `scope`, `site`, its nodes, its blob (the cone's variables and this constraint) and `text`, the constraint as written for unsat messages |
+| `zbc_actcon` | 40 | a cone constraint: `kind` (0 type, 1 activity, 2 with, 3 comp, 4 infer, 5 flow), `owner`, `scope`, `site`, its nodes, its blob (the cone's variables and this constraint) and `text`, the constraint as written for unsat messages |
 | `zbc_actpool` | 48 | a pool instance: `id`, `inst`, `name`, `kind` (buffer/stream/state/resource), `size`, slots, leaves and initial values |
 | `zbc_actclaim` | 24 | a resource claim: `ref`, `lock` (1 lock, 0 share), `iid_slot`, its (inst, pool) pairs |
 | `zbc_actwrite` | 24 | a state or buffer output: `ref`, source slots, (inst, pool) pairs |
@@ -136,7 +241,9 @@ and `n_<x>`.
 
 The field-level definitions are the records in `format/spec.py` (and the
 generated `zbc_format.h`). A solve compiles the cone's base blob, then adds the
-blob of each constraint in force (dv-solve `add_constraint`); the IR of the
+blob of each constraint in force (dv-solve `add_constraint`). A constraint's
+blob declares only the variables it reads, under their ids in the base, unless
+it has selectors, whose blob declares every variable. The IR of the
 constraints is not in the section.
 
 ## Native engine
@@ -153,3 +260,6 @@ still refuses, before running any of it, with `ZBC_ERR_UNSUPPORTED_OP` and
 It refuses with `ZBC_ERR_COMP_INIT` an image whose nodes run in an instance
 other than their parent's (`ZBC_COMP_F_NODE_INST`) but that has no `ACT`
 section ([components.md](components.md)).
+
+It keeps a flow tie (kind 5) off, as it keeps INFER off, so on a tied model
+it runs the producer without lookahead.

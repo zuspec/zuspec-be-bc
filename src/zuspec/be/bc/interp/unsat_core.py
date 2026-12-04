@@ -58,15 +58,31 @@ def unsat_core(source, pins: Optional[Dict[int, int]] = None) -> List[object]:
     """A minimal list of *source*'s located constraints that conflict, in
     source order; empty when it cannot tell (the whole problem is not
     proven unsat, or there are too many to narrow)."""
+    return explain(source, pins)[0]
+
+
+def explain(source, pins: Optional[Dict[int, int]] = None
+            ) -> Tuple[List[object], Dict[int, int]]:
+    """:func:`unsat_core`, and then the *pins* the core needs: each pin is
+    dropped in turn and kept only if the core alone is no longer unsat
+    without it. An empty dict says the conflict is in the constraints
+    whatever was pinned; otherwise it needs those values (a node committed
+    earlier, the state object read now)."""
     cons = list(source.constraints)
     cand = [i for i, c in enumerate(cons) if _is_candidate(c)]
     if not cand or len(cand) > MAX_CANDIDATES or not _is_unsat(source, cons, pins):
-        return []
+        return [], {}
     keep = set(range(len(cons)))
     for i in cand:
         trial = keep - {i}
         if _is_unsat(source, [cons[j] for j in sorted(trial)], pins):
             keep = trial
+    kept = [cons[j] for j in sorted(keep)]
+    need = dict(pins or {})
+    for vid in sorted(need):
+        trial = {k: v for k, v in need.items() if k != vid}
+        if _is_unsat(source, kept, trial):
+            need = trial
     core = [cons[i] for i in sorted(keep) if i in cand]
     # Several IR constraints from one statement count once.
     seen, out = set(), []
@@ -75,7 +91,7 @@ def unsat_core(source, pins: Optional[Dict[int, int]] = None) -> List[object]:
         if k not in seen:
             seen.add(k)
             out.append(c)
-    return out
+    return out, need
 
 
 def _where(c) -> Tuple[str, int]:

@@ -132,6 +132,10 @@ class Engine:
         self.session = None
         self.root = ""
         self.calls = {}
+        #: ``traverse_seed`` (load option): "index" forks the n-th action
+        #: object's seed from the root seed, "root" gives each the root seed
+        self.traverse_seed = "index"
+        self._reseed()
         self.chan_notes = []   # N_CHAN notifies before any call (notify)
         #: per call: the request SV answers now, and those it is not yet given
         self.last, self.taken, self.queued = {}, {}, {}
@@ -165,7 +169,7 @@ class Engine:
     # -- set-up ------------------------------------------------------------ #
 
     #: load options pyvm knows (``zsp_rt_bc::load``'s ``opts``)
-    OPTIONS = ("root", "platform", "seed")
+    OPTIONS = ("root", "platform", "seed", "traverse_seed")
     #: APIs whose imports this engine serves itself, outside the import API
     #: a host implements (``import_hash``); a subclass names its own
     HOST_APIS: tuple = ()
@@ -174,7 +178,8 @@ class Engine:
         """Load image ``path`` (``_load_image``) and construct its tree
         (``load_model``). ``opts``, comma-separated: ``root=<type>`` (""
         = the image's), ``platform=fake`` (the register fake keeps what
-        the bus returned), ``seed=<n>`` (the tree's and the calls'). An
+        the bus returned), ``seed=<n>`` (the tree's and the calls'),
+        ``traverse_seed=index|root`` (``_obj_seed``). An
         option pyvm does not know is ignored and reported. Returns 0, or
         -1 (``error(0)``)."""
         try:
@@ -193,6 +198,11 @@ class Engine:
             #: the image as loaded: its root candidates (``root_type``)
             self.image_model = model
             self.platform = o.get("platform", "")
+            mode = o.get("traverse_seed") or "index"
+            if mode not in ("index", "root"):
+                raise ValueError(f"traverse_seed={mode}: expected index or root")
+            self.traverse_seed = mode
+            self._reseed()
             if o.get("root"):
                 model, root = self._candidate(o["root"]), o["root"]
             self.load_model(model, o.get("root") or None, self.platform, root)
@@ -284,6 +294,7 @@ class Engine:
             s.seed = _u64(seed)
             s.construct(self.root_type)
             self.run_started = False
+            self._reseed()
             return 0
         except Exception as e:
             return self._fail(0, e)
@@ -301,6 +312,7 @@ class Engine:
                 self.call_end(h)
             s.construct(self.root_type)
             self.run_started = False
+            self._reseed()
             dbg = getattr(self, "_dbg", None)
             if dbg is not None:
                 dbg[0].rebind(s.vm)
@@ -816,10 +828,32 @@ class Engine:
         try:
             if not parent:
                 self._switch_root(type_name)
-            return self._table().new(type_name, parent, seed=self.session.seed)
+                return self._table().new(type_name, parent, seed=self.session.seed)
+            seed = self._obj_seed()
+            h = self._table().new(type_name, parent, seed=seed)
+            self.obj_seeds[h] = seed
+            return h
         except Exception as e:
             self._fail(0, e)
             return 0
+
+    def _reseed(self) -> None:
+        """Start the action objects' count again (load, a new seed, ``fresh``)."""
+        self.traversals = 0
+        self.obj_seeds = {}
+
+    def _obj_seed(self) -> int:
+        """The seed of the next action object (``traverse``, a typed action
+        call): the first takes the root seed, the n-th after it
+        ``fork_seed(root, n)``, so successive traversals differ and a run
+        repeats from ``+pssvm.seed`` alone. ``traverse_seed=root``: the
+        root seed for every one (as before)."""
+        n, self.traversals = self.traversals, self.traversals + 1
+        root = self.session.seed
+        if self.traverse_seed == "root" or n == 0:
+            return root
+        from zuspec.be.bc.determinism import fork_seed
+        return fork_seed(root, n)
 
     def sub(self, parent: int, path: str) -> int:
         try:
@@ -833,7 +867,8 @@ class Engine:
         0 (``error(0)``)."""
         args, self.args = self.args, []
         try:
-            call = self._table().call(obj, method, args, seed=self.session.seed)
+            call = self._table().call(obj, method, args,
+                                      seed=self.obj_seeds.get(obj, self.session.seed))
         except Exception as e:
             self._fail(0, e)
             return 0
@@ -842,6 +877,7 @@ class Engine:
     def release_obj(self, obj: int) -> int:
         try:
             self._table().release(obj)
+            self.obj_seeds.pop(obj, None)
             return 0
         except Exception as e:
             return self._fail(0, e)

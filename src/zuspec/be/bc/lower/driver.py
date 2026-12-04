@@ -19,7 +19,7 @@ from ..model import ZbcModel, CoroDescriptor, Block, EntryPoint, Op, api_hash_of
 from ..model import HEAP_STR_EQ, HEAP_NEG, HEAPK_STR, heap_imm
 from .context import Lowerer, CoroCtx, branch_inherit
 from .orchestration import lower_orch_stmt
-from .coverage import with_cov_sample
+from .coverage import COV_SAMPLE_KIND, per_instance_covgs, with_cov_sample
 from .procedural import (entry_function_symbols, init_proc_state, lower_comp_init,
                          lower_entry_function, proc_state)
 from .errors import LoweringError
@@ -48,6 +48,8 @@ def lower_coroutine(coro, lowerer: Lowerer,
     ctx.src_fields = list(getattr(coro, "fields", []) or [])
     ctx.action_type = getattr(coro, "action_type", None)
     init_proc_state(ctx, coro)
+    ctx.cov_sample = next((s for s in coro.body if isinstance(s, SC.ScExecBlock)
+                           and s.kind == COV_SAMPLE_KIND), None)
     coro_sr = lowerer.prov.src_ref(coro, name=coro.name)
 
     blocks: List[Block] = []
@@ -105,6 +107,8 @@ def _imports_table(imports) -> dict:
             "ret_type": getattr(d, "ret_type", None),
             "string_at": list(getattr(d, "string_at", None) or []),
             "struct_at": dict(getattr(d, "struct_at", None) or {}),
+            "out_at": list(getattr(d, "out_at", None) or []),
+            "arg_types": [tuple(t) for t in (getattr(d, "arg_types", None) or [])],
         }
     return table
 
@@ -141,11 +145,20 @@ def _import_decl(d) -> dict:
 
 def _import_ret_types(d, types) -> dict:
     """``{"ret_types": [(width, signed), ...]}``, the leaves the host hands
-    back, when *d* returns a struct (F6.4b2); else nothing. A string leaf
+    back, when *d* returns a struct (F6.4b2) or has ``output``/``inout``
+    arguments (then also ``out_at``, their indices); else nothing. A string leaf
     is ``(64, False, "string")``: the host answers it with text (F6.3b2)."""
     from .types import value_type, StructT
     rt = (getattr(d, "struct_at", None) or {}).get("return")
     st = value_type(rt, types) if rt is not None else None
+    out_at = list(getattr(d, "out_at", None) or [])
+    if out_at:
+        # `output`/`inout` arguments (FN-IMPORT.4): the host answers the
+        # result (if any), then each such argument's value, in order.
+        args = list(getattr(d, "arg_types", None) or [])
+        ret = [list(d.ret_type)] if getattr(d, "ret_type", None) is not None else []
+        return {"ret_types": ret + [list(args[i]) for i in out_at],
+                "out_at": out_at}
     if not isinstance(st, StructT):
         return {}
     return {"ret_types": [[lt.width, lt.signed] + (["string"] if lt.kind == "string" else [])
@@ -290,6 +303,61 @@ def _class_table(types, comp_tree, comps, entries) -> list:
     by_name = lambda r: r["qname"]
     return (sorted(comp_rows, key=by_name) + sorted(act_rows, key=by_name)
             + sorted(struct_rows, key=by_name))
+
+
+def _assigned_fields(node, out):
+    """Adds to *out* the dotted names of ``self`` fields that the statements
+    under *node* assign."""
+    from zuspec.ir.core import expr as E
+    from zuspec.ir.core import stmt as S
+
+    def name(e):
+        if isinstance(e, E.ExprAttribute):
+            if isinstance(e.value, E.TypeExprRefSelf):
+                return e.attr
+            b = name(e.value)
+            return b and b + "." + e.attr
+        return None
+
+    if isinstance(node, (list, tuple)):
+        for n in node:
+            _assigned_fields(n, out)
+        return
+    if not dc.is_dataclass(node):
+        return
+    if isinstance(node, S.StmtAssign):
+        out.update(n for n in map(name, node.targets) if n)
+    elif isinstance(node, S.StmtAugAssign) and name(node.target):
+        out.add(name(node.target))
+    for f in dc.fields(node):
+        v = getattr(node, f.name)
+        if isinstance(v, (list, tuple)) or (dc.is_dataclass(v) and isinstance(v, S.Stmt)):
+            _assigned_fields(v, out)
+
+
+def _with_body_check(coro):
+    """*coro* with its constraints checked again after the last ``post_solve``
+    or ``body`` block, when those blocks assign a field a constraint reads
+    (LRM 13.4.13: "illegal if the new values ... conflict"; no backtracking).
+    Problems that read lists are left unchecked."""
+    from .orchestration import ScBodyCheck
+
+    sp = next((s for s in coro.body if isinstance(s, SC.ScSolveProblem)
+               and s.constraints and s.vars and not s.input_arrays), None)
+    at = [i for i, s in enumerate(coro.body)
+          if isinstance(s, SC.ScExecBlock) and s.kind in ("post_solve", "body")]
+    if sp is None or not at:
+        return coro
+    written = set()
+    _assigned_fields([coro.body[i] for i in at], written)
+    if not written & {v.name for v in sp.vars}:
+        return coro
+    check = ScBodyCheck(**{f.name: getattr(sp, f.name) for f in dc.fields(sp)})
+    check.vars = [dc.replace(v, input=True) for v in sp.vars]
+    check.writeback = {}
+    body = list(coro.body)
+    body.insert(at[-1] + 1, check)
+    return dc.replace(coro, body=body)
 
 
 def _with_solve_point(coro):
@@ -528,7 +596,8 @@ def lower_scenario(coros, entry: int = 0,
                 try:
                     nt = build_tree(layouts, t.root, t.type_qname, comps=lowerer.comps,
                                     root_comp=comp_tree.root,
-                                    claims=lambda *a: exec_claim_members(lowerer, *a))
+                                    claims=lambda *a: exec_claim_members(lowerer, *a),
+                                    problems=getattr(t, "shape_problems", None))
                 except UnsupportedConstructError as e:
                     raise LoweringError(str(e), loc=getattr(e, "loc", None)) from e
                 nt.lookahead = t.lookahead
@@ -538,9 +607,10 @@ def lower_scenario(coros, entry: int = 0,
     # With run_start/run_end blocks, it is always there, and $run_start and
     # $run_end follow it (ZBC_COMP_F_RUN_HOOKS).
     run_hooks = comp_tree is not None and _run_hooks(comp_tree)
-    from .procedural import comp_ref_slots
+    from .procedural import comp_ref_slots, comp_type_slots
     init_idx = (len(coros) if comp_tree is not None
-                and (comp_tree.init or run_hooks or comp_ref_slots(comp_tree, lowerer))
+                and (comp_tree.init or run_hooks or comp_ref_slots(comp_tree, lowerer)
+                     or comp_type_slots(comp_tree, lowerer))
                 else None)
     lowerer.n_toplevel = (len(coros) + (1 if init_idx is not None else 0)
                           + (2 if run_hooks else 0))
@@ -552,7 +622,7 @@ def lower_scenario(coros, entry: int = 0,
     lowerer.scoped = any(t.cones for t in trees.values())
     coros = [_with_solve_point(c) if c.action_type in lowerer.cone_types else c
              for c in coros]
-    coros = [with_cov_sample(c, lowerer.types) for c in coros]
+    coros = [with_cov_sample(_with_body_check(c), lowerer.types) for c in coros]
     # Pre-register coroutine names so INVOKE/SPAWN can resolve forward references.
     for i, c in enumerate(coros):
         lowerer._coro_index[c.name] = i
@@ -605,6 +675,8 @@ def lower_scenario(coros, entry: int = 0,
                 activations[i] = _activation_table(c, trees[c.name], types)
             except UnsupportedConstructError as e:
                 raise LoweringError(str(e), loc=getattr(e, "loc", None)) from e
+
+    per_instance_covgs(lowerer.covgs, trees.values())
 
     apis = _api_table(imports)
     api_id = {a["name"]: a["id"] for a in apis if a["kind"] == "user"}
@@ -723,7 +795,8 @@ def lower_module(module, entry_action: Optional[str] = None,
                 trees[entry] = build_tree(
                     layouts, entry, ec.action_type,
                     comps=CompLayouts(types) if comp_tree is not None else None,
-                    root_comp=comp_tree.root if comp_tree is not None else None)
+                    root_comp=comp_tree.root if comp_tree is not None else None,
+                    problems=getattr(module, "shape_problems", None))
             except UnsupportedConstructError as e:
                 raise LoweringError(str(e), loc=getattr(e, "loc", None)) from e
     if types:
@@ -741,7 +814,8 @@ def lower_module(module, entry_action: Optional[str] = None,
                 continue
             try:
                 nt = build_tree(layouts, name, c.action_type, comps=comps,
-                                root_comp=comp_tree.root if comp_tree is not None else None)
+                                root_comp=comp_tree.root if comp_tree is not None else None,
+                                problems=getattr(module, "shape_problems", None))
             except UnsupportedConstructError:
                 continue                # its traversing action's tree reports it
             if nt.cones or every_tree:
