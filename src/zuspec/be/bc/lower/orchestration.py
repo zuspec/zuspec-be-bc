@@ -13,6 +13,7 @@ ScIf/ScLoop (see :mod:`.control`). ScSelect and non-ALL joins are still deferred
 rejected cleanly.
 """
 
+import dataclasses as dc
 from typing import Optional
 
 from zuspec.ir.core import scenario as SC
@@ -29,7 +30,7 @@ from . import control
 from . import parallel
 from . import select
 from .errors import LoweringError
-from .coverage import COV_SAMPLE_KIND, lower_cov_sample
+from .coverage import COV_SAMPLE_KIND, COV_SAMPLE_START_KIND, lower_cov_sample
 
 _VOID = 0xFFFFFFFF
 
@@ -55,7 +56,7 @@ def lower_orch_stmt(ctx: CoroCtx, s, is_suspend: bool = False) -> Optional[Op]:
 
 
 def _dispatch(ctx: CoroCtx, s, is_suspend, sr) -> Optional[Op]:
-    if isinstance(s, SC.ScExecBlock) and s.kind == COV_SAMPLE_KIND:
+    if isinstance(s, SC.ScExecBlock) and s.kind in (COV_SAMPLE_KIND, COV_SAMPLE_START_KIND):
         lower_cov_sample(ctx, s)
         return None
 
@@ -194,7 +195,36 @@ def _lower_import(ctx: CoroCtx, s, sr) -> Optional[Op]:
     return Op.IMPORT if s.blocking else None
 
 
+@dc.dataclass(kw_only=True)
+class ScBodyCheck(SC.ScSolveProblem):
+    """The action's constraints checked again after an exec block that
+    assigns a field they read (LRM 13.4.13, 16.4.10 b.x): every variable
+    pinned to its field, nothing written back. Lowered as a procedural
+    SOLVE whose variables are all inputs, which the interpreter reads as
+    a check (no new record kind)."""
+
+
+def _lower_body_check(ctx: CoroCtx, s, sr) -> Optional[Op]:
+    from .constraints import build_solve_blob
+    problem_bytes, _ = build_solve_blob(s)
+    var_names = [""] * (max(v.var_id for v in s.vars) + 1)
+    for v in s.vars:
+        var_names[v.var_id] = v.name
+    problem = SolveProblem(
+        var_names=var_names,
+        input_slots={(v.slot if v.slot >= 0 else v.var_id): v.var_id for v in s.vars},
+        problem_bytes=problem_bytes,
+        source=s,
+        procedural=True,
+        seed_kind="fixed",
+    )
+    ctx.emit(Op.SOLVE, (ctx.lowerer.add_problem(problem),), src_ref=sr)
+    return None
+
+
 def _lower_solve(ctx: CoroCtx, s, sr) -> Optional[Op]:
+    if isinstance(s, ScBodyCheck):
+        return _lower_body_check(ctx, s, sr)
     # A model's rand field is randomized over its domain even with no
     # constraint on it, so a lowered PSS model always takes the solver path.
     # The blob-less path below serves hand-built scenarios that pair it with a

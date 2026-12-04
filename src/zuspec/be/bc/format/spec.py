@@ -518,7 +518,7 @@ RECORDS: List[Record] = [
             Field("size", "u32", comment="object slots"),
             Field("root", "u32", comment="string"),
             Field("type", "u32", comment="string: root action type"),
-            Field("flags", "u32", comment="bit 0: lookahead"),
+            Field("flags", "u32", comment="bit 0: lookahead; bit 1: shape0 ends with same-object ties"),
             Field("node0", "u32"),
             Field("n_nodes", "u32"),
             Field("scope0", "u32"),

@@ -161,10 +161,15 @@ class SolveCache:
         solve from the same state under the full ``max_restarts`` budget.
         Both steps are deterministic in the seed, so a run is still
         reproducible and a reused context still answers as a fresh one.
+
+        A problem with soft constraints takes the plain search only: dv-solve
+        relaxes a soft by rewinding to the innermost checkpoint, so the one
+        the two steps need, taken after the pins, would keep a pin's
+        conflict with a soft and the solve would be unsat (pssc 4f, CS.45).
         """
         self.solves += 1
         fair = self.fair_pick
-        if not self.use_lcg:
+        if not self.use_lcg or getattr(ctx, "pssc_soft", False):
             return ctx.solve(seed=seed, max_restarts=self.max_restarts, fair_pick=fair)
         from dv_solve.ctx import SOLVE_TIMEOUT
         cp = ctx.checkpoint()
@@ -197,6 +202,10 @@ class SolveCache:
                 if rc == -2:
                     raise CompileUnsatError("constraints unsat")
                 raise RuntimeError("dv-solve add_constraint failed (%d)" % rc)
+        # A soft constraint is only ever in a whole blob (its first part)
+        from dv_solve.problem import _ProblemHeader
+        hdr = _ProblemHeader.from_buffer_copy(parts[0][:ctypes.sizeof(_ProblemHeader)])
+        ctx.pssc_soft = hdr.n_softs > 0
         self.compiles += 1
         return ctx
 

@@ -61,6 +61,15 @@ def test_sized_array_spreads_values_remainder_last():
     assert bins == {"q[0]": 2, "q[1]": 2, "q[2]": 2}
 
 
+def test_sized_array_keeps_duplicate_values():
+    """LRM 15.3.3.1 b.2: ``fixed[4] = [1..10, 1, 4, 7]`` spreads 13 values,
+    <1,2,3> <4,5,6> <7,8,9> <10,1,4,7>: 1, 4 and 7 land in two bins."""
+    doc = _cg([_cp("cp_x", [_b("fixed", [[1, 10], 1, 4, 7], array=True,
+                                size=4)])])
+    bins, _ = _bins(doc, [7], [1], [10], [5])
+    assert bins == {"fixed[0]": 1, "fixed[1]": 1, "fixed[2]": 1, "fixed[3]": 3}
+
+
 def test_ignore_and_illegal_take_values_out_of_other_bins():
     doc = _cg([_cp("cp_x", [_b("all", [[0, 15]]), _b("ig", [3], kind="ignore"),
                             _b("bad", [7], kind="illegal")])])
@@ -126,8 +135,31 @@ def test_cross_select_bins_take_samples_out_of_auto_bins():
                 "bins": [{"name": "ones", "kind": "ignore", "select": sel}]}])
     r = bin_samples([doc], [(0, [0, 0]), (0, [3, 1])])["pss_top::A::cs"]
     x = r["crosses"]["ab"]
-    assert x["bins"]["ones"] == 1 and x["bins"]["<hi,o>"] == 0
+    assert x["bins"]["ones"] == 1 and "<hi,o>" not in x["bins"]
     assert x["bins"]["<lo,z>"] == 1 and x["kinds"] == {"ones": "ignore"}
+
+
+def test_cross_with_selects_coverpoint_bins():
+    """LRM 15.4.3 Example 210: a cross ``with`` selects the products whose
+    bins hold a value tuple it is true of; a = 2 hits <lo,z> through 0."""
+    sel = {"op": "Eq", "args": [{"ref": "cp_a"}, {"c": 0}]}
+    doc = _cg([_cp("cp_a", [_b("lo", [[0, 1]]), _b("hi", [[2, 3]])], width=2),
+               _cp("cp_b", [_b("z", [0]), _b("o", [1])], width=1)],
+              [{"name": "ab", "coverpoints": ["cp_a", "cp_b"], "iff": False,
+                "bins": [{"name": "zero", "kind": "bins", "select": sel}]}])
+    r = bin_samples([doc], [(0, [1, 0]), (0, [1, 1]), (0, [3, 1])])
+    assert r["pss_top::A::cs"]["crosses"]["ab"]["bins"] == {
+        "zero": 2, "<hi,z>": 0, "<hi,o>": 1}
+
+
+def test_cross_with_over_too_many_values_is_an_error():
+    sel = {"op": "Eq", "args": [{"ref": "cp_a"}, {"c": 0}]}
+    doc = _cg([_cp("cp_a", [_b("all", [[0, None]])], width=16),
+               _cp("cp_b", [_b("all", [[0, None]])], width=16)],
+              [{"name": "ab", "coverpoints": ["cp_a", "cp_b"], "iff": False,
+                "bins": [{"name": "zero", "kind": "bins", "select": sel}]}])
+    with pytest.raises(CovError, match="cross 'ab' bin 'zero'"):
+        Binner(doc)
 
 
 def test_merge_adds_hits_and_samples():

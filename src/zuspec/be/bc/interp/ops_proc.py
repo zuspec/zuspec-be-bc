@@ -292,8 +292,9 @@ _PROC = {
     Op.AND: _binop(lambda a, b: a & b),
     Op.OR: _binop(lambda a, b: a | b),
     Op.XOR: _binop(lambda a, b: a ^ b),
-    Op.SHL: _binop(lambda a, b: a << (b & 63)),
-    Op.SHR: _binop(lambda a, b: a >> (b & 63)),
+    # A count of 64 or more (unsigned) vacates every bit (LRM 8.5.7).
+    Op.SHL: _binop(lambda a, b: a << b if b < 64 else 0),
+    Op.SHR: _binop(lambda a, b: a >> b if b < 64 else 0),
     Op.NEG: _op_neg,
     Op.NOT: _op_not,
     Op.CMP_EQ: _cmp(lambda a, b: a == b),

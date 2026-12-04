@@ -116,17 +116,19 @@ def test_done_waits_for_outstanding_and_bad_req_id():
         call.complete(b.req_id)                              # dropped
 
 
-def test_cancelled_branch_discards_late_completion():
-    # parallel FIRST(1) { wait 1 || read32(0x100) }: the wait wins; the read's
-    # request stays outstanding and its late completion is discarded
+def test_join_first_surplus_branch_keeps_its_request():
+    # parallel FIRST(1) { wait 1 || read32(0x100) }: the wait wins; the read
+    # branch runs on, un-joined (LRM join_first), so the call waits for its
+    # completion before it is DONE
     call = _call2(parallel(wait(1), mem_read(0x100), first=1))
     assert call.run().status_name == "REQS"
     (rd,) = ScriptedHost(call).take_all()
     r = call.run()
     assert (r.status_name, r.on) == ("WAIT", "TIME")
     r = call.run()                                           # no clock: t=1
-    assert r.status_name == "DONE"
-    call.complete(rd.req_id, 9)                              # accepted, ignored
+    assert (r.status_name, r.on) == ("WAIT", "REQS")
+    call.complete(rd.req_id, 9)
+    assert call.run().status_name == "DONE"
     call.end()
 
 

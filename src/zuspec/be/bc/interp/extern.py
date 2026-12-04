@@ -186,7 +186,7 @@ class NativeBlobBackend(SolveBackend):
         state = {vid: _signed_value(val, *specs[vid]) for vid, val in (pins or {}).items()}
         rc, got, elems = h.randomize(seed & self._MASK64, state, arrays or [])
         if rc != RANDOMIZE_OK:
-            raise _unsat(problem, pins)
+            raise _unsat(problem, pins, arrays)
         # The elements of the rand lists, by array id, for the caller to
         # write back (F6.10e).
         self.solved_arrays = elems
@@ -196,14 +196,23 @@ class NativeBlobBackend(SolveBackend):
         return {problem.var_names[v]: got.get(v, 0) & self._MASK64 for v in vids}
 
 
-def _unsat(problem, pins):
+def _unsat(problem, pins, arrays=None):
     """The SolveUnsatError for *problem*: with its source at hand, it names
-    the constraints that conflict (``.core``, a list of their ``Loc``)."""
+    the constraints that conflict (``.core``, a list of their ``Loc``), or
+    the list element a constraint reads past the list's end."""
     from .solve_cache import SolveUnsatError
     from .unsat_core import describe, unsat_core
 
     core = []
     src = problem.source
+    oob = _list_oob(src, arrays) if src is not None and arrays else None
+    if oob is not None:
+        msg = oob[0]
+        if oob[1] is not None:
+            msg += " (%s:%d)" % (oob[1].file or "", oob[1].line or 0)
+        e = SolveUnsatError(msg)
+        e.core = [oob[1]] if oob[1] is not None else []
+        return e
     if src is not None and not getattr(problem, "input_arrays", None):
         core = unsat_core(src, {vid: _domain_value(val, src.vars[vid])
                                 for vid, val in (pins or {}).items()})
@@ -213,6 +222,46 @@ def _unsat(problem, pins):
     e = SolveUnsatError(msg)
     e.core = [c.loc for c in core]
     return e
+
+
+def _list_oob(src, arrays):
+    """``(message, loc)`` for the first constraint of *src* that reads a list
+    element ``l[k]`` (a constant k, not under ``||`` or ``?:``) past the end
+    of *arrays*' list (LRM 13.4.2), else None."""
+    import dataclasses
+    from zuspec.ir.core import constraint as C
+    from zuspec.ir.core import expr as E
+
+    lists = {a.slot: a for a in getattr(src, "input_arrays", None) or []}
+
+    def reads(e):
+        if isinstance(e, E.ExprSubscript):
+            v, k = e.value, e.slice
+            if (isinstance(v, E.ExprRefField) and isinstance(v.base, E.TypeExprRefSelf)
+                    and v.index in lists and isinstance(k, E.ExprConstant)
+                    and isinstance(k.value, int)):
+                yield lists[v.index], k.value
+            return
+        if ((isinstance(e, E.ExprBin) and e.op is E.BinOp.Or)
+                or (isinstance(e, E.ExprBool) and e.op is E.BoolOp.Or)
+                or type(e).__name__ == "ExprIfExp"):
+            return
+        if isinstance(e, E.Expr) and dataclasses.is_dataclass(e):
+            for f in dataclasses.fields(e):
+                x = getattr(e, f.name)
+                for y in (x if isinstance(x, (list, tuple)) else [x]):
+                    if isinstance(y, E.Expr):
+                        yield from reads(y)
+
+    for c in src.constraints:
+        if not isinstance(c, C.ConstraintExpr):
+            continue
+        for a, k in reads(c.expr):
+            n = len(arrays[a.array_id] or []) if a.array_id < len(arrays) else 0
+            if k >= n:
+                return ("%s[%d] is out of bounds: %s has %d element%s"
+                        % (a.name, k, a.name, n, "" if n == 1 else "s"), c.loc)
+    return None
 
 
 def _signed_value(val: int, width: int, signed: bool) -> int:

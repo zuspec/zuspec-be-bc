@@ -71,7 +71,8 @@ class ShapeInfer:
         self.root: Dict[int, tuple] = {}
         #: node about to be solved -> the partners it starts once solved
         self.partner_of: Dict[int, List[int]] = {}
-        #: consumers arranged for in their current traversal
+        #: (consumer, input arranged for) in the consumer's current
+        #: traversal; the input is None when not named (4k2b2b)
         self.arranged: set = set()
         #: hidden node -> the values its next solve pins, by object slot
         self.pins: Dict[int, Dict[int, int]] = {}
@@ -89,15 +90,18 @@ class ShapeInfer:
 
     # -- the consumer's side --------------------------------------------------
 
-    def next(self, node, site, seed, frame, cone, pins) -> Optional[int]:
+    def next(self, node, site, seed, frame, cone, pins, pk=None) -> Optional[int]:
         """The next instance to run before *node* is solved again: from its
-        queue, or the first of a new arrangement (once per traversal).
+        queue, or the first of a new arrangement (once per traversal and
+        input: *pk*, the pick to feed, else the first with shapes; 4k2b2b).
         None when there is none."""
         q = self.queue.get(node)
-        if not q and node not in self.arranged:
-            self.arranged.add(node)
+        key = (node, pk.ref if pk is not None else None)
+        if not q and key not in self.arranged:
+            self.arranged.add(key)
             q = self.queue[node] = self._arrange(
-                node, site, seed, cone, pins, comp=getattr(frame, "comp", None)) or []
+                node, site, seed, cone, pins, comp=getattr(frame, "comp", None),
+                pk=pk) or []
         if not q:
             return None
         p, vals, partners = q.pop(0)
@@ -119,8 +123,8 @@ class ShapeInfer:
         to run, the next of them (an int); then ``(pins, partners)``: the
         values of its stream's leaves (by slot) and the partners to start
         once it is solved. None when no arrangement serves it."""
-        if node not in self.arranged:
-            self.arranged.add(node)
+        if (node, None) not in self.arranged:
+            self.arranged.add((node, None))
             plan = self._arrange(node, site, seed, cone, pins, field=self.streams[node][0],
                                  comp=getattr(frame, "comp", None))
             if plan is None:
@@ -140,7 +144,7 @@ class ShapeInfer:
     def done(self, node) -> None:
         """*node* is solved: its next traversal may arrange again."""
         self.queue.pop(node, None)
-        self.arranged.discard(node)
+        self.arranged = {x for x in self.arranged if x[0] != node}
         self.failed.pop(node, None)
         self.root.pop(node, None)
         if node in self.nodes:
@@ -171,7 +175,7 @@ class ShapeInfer:
 
     # -- the arrangement ------------------------------------------------------
 
-    def _arrange(self, node, site, seed, cone, pins, field=None, comp=None):
+    def _arrange(self, node, site, seed, cone, pins, field=None, comp=None, pk=None):
         """An arrangement for *node*: of its buffer input no completed
         object fits (*field* None), or of its stream *field* that nothing in
         the activity partners (G4c). Returns the plan (see :meth:`_emit`),
@@ -180,11 +184,13 @@ class ShapeInfer:
         levels by path, in a context of its own. A consumer whose instance
         is a choice of its cone is arranged for one candidate instance at a
         time, in an order drawn from *seed*, the choice fixed to it (G4d);
-        *comp* is the traversing frame's instance."""
+        *comp* is the traversing frame's instance; *pk* the buffer input's
+        pick, when named."""
         act, t = self.act, self.act.t
         tree = t.tree
         if field is None:
-            pk = next((x for x in t.nodes_picks[node] if self.owns(x.infer_nodes)), None)
+            if pk is None or not self.owns(pk.infer_nodes):
+                pk = next((x for x in t.nodes_picks[node] if self.owns(x.infer_nodes)), None)
             if pk is None:
                 return None
             by_inst = [(kk, ns) for kk, ns in pk.infer_nodes

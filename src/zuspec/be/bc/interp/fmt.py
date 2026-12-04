@@ -2,9 +2,8 @@
 fmt.py -- PSS string formatting (LRM 21.1.1), for ``message()``.
 
 ``%[flags][width][.precision]format`` with flags ``- + space # 0`` and formats
-``d u x X o b B n s e E f g G`` plus ``%%``. ``%p`` is not supported (bc has
-no chandle values to print) and is rejected when the format is registered, not
-at run time.
+``d u x X o b B n s p e E f g G`` plus ``%%``. ``%p`` prints a chandle in
+hexadecimal with a leading ``0x``.
 
 Each value arrives as the 64-bit canonical register the lowering produced plus
 its static type (:meth:`..lower.types.T.descriptor`), which is what decides how
@@ -61,8 +60,6 @@ def parse_format(fmt: str) -> List[Spec]:
                 raise ValueError(f"malformed '%%' at offset {j}")
             i = m.end()
             continue
-        if conv == "p":
-            raise ValueError(f"%{conv} is not supported by bc")
         prec = m.group("prec")
         out.append(Spec(j, m.end(), m.group("flags"),
                         int(m.group("width")) if m.group("width") else None,
@@ -186,6 +183,11 @@ def format_message(fmt: str, descs: Sequence[dict], values: Sequence[int],
                 out.append(_render_text(spec, names[0]))
             else:
                 raise ValueError("%n formats only an enum or a bool")
+        elif spec.conv == "p":
+            # 21.1.1: a chandle in hexadecimal with a leading 0x.
+            if kind != "chandle":
+                raise ValueError("%p formats only a chandle")
+            out.append(_pad(spec, "0x%x" % _unsigned(v, 64)))
         elif spec.conv == "s":
             if kind != "string":
                 raise ValueError("%s formats only a string")

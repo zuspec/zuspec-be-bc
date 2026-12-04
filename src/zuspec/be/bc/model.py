@@ -295,6 +295,10 @@ BUILTIN_URANDOM_RANGE = BUILTIN_BASE + 18
 BUILTIN_FILE_READ = BUILTIN_BASE + 19
 BUILTIN_FILE_READ_LINES = BUILTIN_BASE + 20
 BUILTIN_FILE_WRITE_LINES = BUILTIN_BASE + 21
+#: std_pkg ``format(fmt, args...)`` (21.1.2): args = (msg_idx,), a ``messages``
+#: entry as for ``print()`` (first slot 0) -> a new heap string, the text
+#: ``print()`` would give. Refused by the C engine as the heap, like file_read.
+BUILTIN_FORMAT = BUILTIN_BASE + 22
 
 
 def is_orchestration(op: Op) -> bool:
@@ -1588,7 +1592,8 @@ class ZbcModel:
             # A u32-list index, 0 when the tree has no shape node.
             tree = t.tree
             sn = getattr(tree, "shape_nodes", None) or {}
-            if not sn:
+            ties = getattr(tree, "same_objects", None) or []
+            if not sn and not ties:
                 return 0
             from .interp.shape_infer import shape_template
             ss = getattr(tree, "stream_shapes", None) or {}
@@ -1625,6 +1630,10 @@ class ZbcModel:
             for cid in cids:
                 cv = t.con_vars(t.cones[cid])
                 out += [cid, len(cv)] + [w for r in cv for w in [len(r)] + list(r)]
+            if ties:
+                # INF.10: inputs constrained ``==`` share one object (flags
+                # bit 1 says this tail is there)
+                out += [len(ties)] + [w for a, b in ties for w in (a, b)]
             if not lst:
                 lst.append(0)   # index 0 means "none"
             return ul(out)[0]
@@ -1635,14 +1644,16 @@ class ZbcModel:
 
             a = REC["zbc_act"]()
             a.coro, a.size, a.root, a.type = coro, tree.size, st(tree.root), st(tree.type_qname)
-            a.flags = 1 if tree.lookahead else 0
+            a.flags = ((1 if tree.lookahead else 0)
+                       | (2 if getattr(tree, "same_objects", None) else 0))
             a.node0, a.n_nodes = cnt["node"], len(tree.nodes)
             for i, n in enumerate(tree.nodes):
                 assert n.id == i, (n.id, i)
                 r = REC["zbc_actnode"]()
                 r.path, r.type, r.base, r.size = st(n.path), st(n.type_qname), n.base, n.size
                 r.parent, r.decl_scope, r.comp_slot = opt(n.parent), opt(n.decl_scope), opt(n.comp_slot)
-                r.comp0, r.n_comp = ul(n.comp)
+                # an inferred node's offset from its consumer may be negative
+                r.comp0, r.n_comp = ul([c & 0xFFFFFFFF for c in n.comp])
                 r.child0, r.n_children = ul(n.children)
                 ac = getattr(n, "addr_claims", None) or ()
                 carry = getattr(n, "addr_carry", None) or ()
@@ -1914,7 +1925,7 @@ class ZbcModel:
             return SC.ScStateWrite(ref=strings[w.ref], src=ul(w.src0, w.n_src),
                                    pools=pairs(w.pool0, w.n_pools))
 
-        def shapes(i, tree):
+        def shapes(i, tree, ties=False):
             # G7: the shape section (see the writer); sets the tree's shape
             # tables and returns the consumers' cones' read sets
             from zuspec.ir.core.xf.pss_lower import shapes as SH
@@ -1967,6 +1978,8 @@ class ZbcModel:
             for _ in range(one()):
                 cid, nc = take(2)
                 cvs[cid] = [tuple(take(one())) for _ in range(nc)]
+            if ties:
+                tree.same_objects = [tuple(take(2)) for _ in range(one())]
             return cvs
         out = {}
         for a in acts:
@@ -1975,7 +1988,7 @@ class ZbcModel:
                 tnodes.append(SC.ScActionNode(
                     id=i, path=strings[r.path], type_qname=strings[r.type], base=r.base,
                     size=r.size, parent=opt(r.parent), decl_scope=opt(r.decl_scope),
-                    children=ul(r.child0, r.n_children), comp=ul(r.comp0, r.n_comp),
+                    children=ul(r.child0, r.n_children), comp=[c - (c >> 31 << 32) for c in ul(r.comp0, r.n_comp)],
                     comp_slot=opt(r.comp_slot),
                     addr_claims=[(strings[q[0]], opt(q[1]), q[2], opt(q[3])) for q in
                                  (ul(r.addr0 + 1 + 4 * j, 4)
@@ -2031,7 +2044,7 @@ class ZbcModel:
                                  init_slots=ul(r.init0, r.n_init))
                        for r in pools[a.pool0:a.pool0 + a.n_pools]],
                 lookahead=bool(a.flags & 1))
-            cvs = shapes(a.shape0, tree)
+            cvs = shapes(a.shape0, tree, bool(a.flags & 2))
             init = {}
             for r in inits[a.init0:a.init0 + a.n_init]:
                 v = r.value - (1 << 64) if r.value >> 63 else r.value

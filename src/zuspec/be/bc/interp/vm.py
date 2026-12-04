@@ -164,6 +164,17 @@ class VM:
         self.sink = sink or NullSink()
         #: (covg id, register values) of each COV_SAMPLE, in order (F4.4)
         self.cov_samples = []
+        #: (root action, tree node, per-type covg id) -> the covg id of that
+        #: node's per-instance collection (LRM 18.7.2, plan 5d)
+        self.cov_inst = {(d["at"]["root"], d["at"]["node"], d["at"]["of"]): i
+                         for i, d in enumerate(getattr(model, "covgs", None) or ())
+                         if d.get("at")}
+        #: (root action, tree node, per-type covg id) -> {component instance
+        #: (None: any) -> the covg id of its pool's collection} (LRM 18.7.1, 5b3)
+        self.cov_pool = {}
+        for i, d in enumerate(getattr(model, "covgs", None) or ()):
+            for root, node, comp, of in d.get("pool_at") or ():
+                self.cov_pool.setdefault((root, node, of), {})[comp] = i
         #: where message() lines go: one call per line, without the newline
         self.out = out or (lambda line: print(line, flush=True))
         #: the run's message verbosity (21.1.3): NONE=0 LOW=1 MEDIUM=2 HIGH=3 FULL=4
@@ -664,7 +675,7 @@ class VM:
         d = {"channel": name, "op": op}
         if ok >= 0:
             d["ok"] = bool(frame.regs[ok])
-        if ok < 0 or d["ok"]:
+        if val >= 0 and (ok < 0 or d["ok"]):
             d["value"] = frame.regs[val]
         self.events.event(ev.CHAN, coro=frame.id, src_ref=sr, detail=d)
 
@@ -887,13 +898,13 @@ class VM:
                     if frame.called:
                         self.sched.ready_first(waiter)    # a call returns at once
                         return
-                    # A FIRST(n) join is satisfied: cancel siblings still counted
-                    # (not yet complete), matching the legacy runtime which cancels
-                    # the branches it did not join.
+                    # A FIRST(n) join is satisfied: the siblings still counted
+                    # run on, un-joined (LRM 11.3.6 join_first: the next
+                    # statement has only a run-time dependency on the first n);
+                    # the containing sequential block's closing join waits for
+                    # them (ACT-JOIN.7).
                     for c in waiter.children:
-                        if c.counted:
-                            c.counted = False
-                            self._cancel(c)
+                        c.counted = False
                     self.sched.ready(waiter)
 
     def _cancel(self, frame: Frame) -> None:

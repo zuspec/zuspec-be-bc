@@ -80,8 +80,10 @@ class Lowerer:
         #: (INVOKE instr, target coroutine name) whose start pc is patched
         #: once every coroutine is lowered
         self.inited_invokes: List[tuple] = []
-        self.strings: List[str] = []
-        self._string_ids: Dict[str, int] = {}
+        # id 0 is "" (as in model.StringTable): a string slot's zero initial
+        # value must read as the empty string (LRM 7.6), not a literal
+        self.strings: List[str] = [""]
+        self._string_ids: Dict[str, int] = {"": 0}
         self.messages: List[dict] = []
         #: string ``==``/``!=`` instructions (code, pc, negate): plain index
         #: compares, made content compares if the model makes run-time strings
@@ -165,6 +167,9 @@ class CoroCtx:
     cov: List[tuple] = dc.field(default_factory=list)
     #: debug lowering: the structural path of the statement being lowered
     cov_path: List[str] = dc.field(default_factory=list)
+    #: the action's ``cov_sample`` marker: a ``return`` in exec body samples
+    #: before it leaves (coverage.py, ``with_cov_sample``)
+    cov_sample: Optional[object] = None
     #: debug lowering: the function whose statements are being lowered
     #: (``<comp type>::<fn>``); "" = the coroutine's own
     cov_scope: str = ""

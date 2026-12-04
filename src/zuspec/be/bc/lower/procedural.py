@@ -33,20 +33,20 @@ import contextlib
 import os
 import re
 import dataclasses as dc
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 from zuspec.ir.core import expr as E
 from zuspec.ir.core import stmt as S
 from zuspec.ir.core.expr_phase2 import ExprList
-from zuspec.ir.core.data_type import DataTypeRegister, DataTypeRegisterGroup
-from zuspec.ir.core.xf.pss_lower.comp_tree import HANDLE
+from zuspec.ir.core.data_type import DataTypeArray, DataTypeRegister, DataTypeRegisterGroup
+from zuspec.ir.core.xf.pss_lower.comp_tree import HANDLE, TYPE_TAG
 
 from ..model import (Op, INSTR_F_HAS_RET, INSTR_F_BLOCKING, INSTR_F_SPIN, INSTR_F_AT,
                      BUILTIN_MESSAGE, BUILTIN_ERROR, BUILTIN_ERROR_MSG,
                      BUILTIN_FATAL_MSG, BUILTIN_PRINT, BUILTIN_READ, BUILTIN_WRITE,
                      BUILTIN_FILE_OPEN, BUILTIN_FILE_CLOSE, BUILTIN_FILE_EXISTS,
                      BUILTIN_FILE_WRITE, BUILTIN_URANDOM, BUILTIN_URANDOM_RANGE,
-                     BUILTIN_FILE_READ, BUILTIN_FILE_READ_LINES,
+                     BUILTIN_FILE_READ, BUILTIN_FILE_READ_LINES, BUILTIN_FORMAT,
                      BUILTIN_FILE_WRITE_LINES, CALL_MAX_ARGS, CoroDescriptor, FARITH_ADD, FARITH_SUB,
                      FARITH_MUL, FARITH_DIV, FARITH_NEG, FCMP_EQ, FCMP_NE, FCMP_LT,
                      FCMP_LE, FCMP_GT, FCMP_GE, FCVT_S2F, FCVT_U2F, FCVT_F2S,
@@ -205,6 +205,9 @@ class ProcState:
     loops: List[_Loop] = dc.field(default_factory=list)
     fns: List[_Fn] = dc.field(default_factory=list)
     exec_kind: str = "body"
+    #: a component tree block being lowered (``lower_comp_tree``): the depth
+    #: of its scopes and the BRs of its ``return;``s, patched to its end
+    block_exit: Optional[Tuple[int, List[int]]] = None
     #: the struct_fields paths that name a sub-action (through its handle),
     #: not an attribute of this action's own
     handles: set = dc.field(default_factory=set)
@@ -240,11 +243,50 @@ def init_proc_state(ctx: CoroCtx, coro) -> None:
                    getattr(coro, "subtree", None) or [])
     at = getattr(coro, "action_type", None)
     st.action_type = at
+    _name_struct_fields(ctx, st, at)
     if at and "::" in at:
         st.component = at.rsplit("::", 1)[0]
         comps = getattr(ctx.lowerer, "comps", None)
         if comps is not None and st.component in comps.types:
-            st.action_comp = CompCtx(st.component)
+            # ``comp`` is the instance the action runs in: when the tree has
+            # one instance of its component type, that instance's own type,
+            # so ``comp.f()`` reaches a derived type's override (17.1).
+            f = _ref_frame(ctx) if getattr(ctx.lowerer, "comp_tree", None) else None
+            st.action_comp = CompCtx(f.type_qname if f is not None else st.component)
+
+
+def _name_struct_fields(ctx: CoroCtx, st: ProcState, at) -> None:
+    """Give each struct attribute's place its declared type, so it knows the
+    structs it derives from (a derived struct used as its base, 8.3). The
+    layout's flattened fields carry only the leaves."""
+    from zuspec.ir.core.xf.pss_lower import layout
+    from zuspec.ir.core.xf.validate import UnsupportedConstructError
+    types = getattr(ctx.lowerer, "types", None) or {}
+
+    def field_type(dt, name):
+        seen = 0
+        while dt is not None and seen < 64:
+            dt = layout.resolve(dt, types)
+            for f in getattr(dt, "fields", None) or []:
+                if getattr(f, "name", None) == name:
+                    return getattr(f, "datatype", None)
+            dt, seen = getattr(dt, "super", None), seen + 1
+        return None
+
+    for name, p in st.struct_fields.items():
+        if p is None or name in st.handles:
+            continue
+        dt = types.get(at) if at else None
+        for part in name.split("."):
+            dt = field_type(dt, part) if dt is not None else None
+        if dt is None:
+            continue
+        try:
+            vt = value_type(dt, types)
+        except (LoweringError, UnsupportedConstructError):
+            continue      # left as it was: leaves only
+        if isinstance(vt, StructT) and vt.leaves == p.type.leaves:
+            p.type = vt
 
 
 def _index_struct_fields(st: ProcState, fields) -> None:
@@ -541,6 +583,8 @@ def type_of(ctx: CoroCtx, e) -> T:
         return v.type if v is not None else U64
     if isinstance(e, E.ExprRefField):
         return proc_state(ctx).by_slot.get(e.index, U64)
+    if isinstance(e, E.ExprPartSelect):
+        return T(e.width, False)            # a select is unsigned (EX-SEL.7)
     c = _ref_value(ctx, e)
     if c is not None:
         return T(32, False, "compref", name=c.type_qname)
@@ -673,6 +717,8 @@ def _ev(ctx: CoroCtx, e, want: Optional[T]) -> Tuple[int, T]:
         return (_const(ctx, c.inst + _ref_origin(ctx)),
                 T(32, False, "compref", name=c.type_qname))
 
+    if isinstance(e, E.ExprPartSelect):
+        return _select_read(ctx, e), T(e.width, False)
     if _is_nullfilehandle(ctx, e):
         return _const(ctx, 0), CHANDLE
     if isinstance(e, E.ExprSubscript) and _is_list(ctx, e.value):
@@ -798,10 +844,14 @@ def _ev_bin(ctx: CoroCtx, e, want: Optional[T]) -> Tuple[int, T]:
         if op == E.BinOp.LShift:
             return normalize(ctx, _op(ctx, Op.SHL, a, n), t), t
         if t.signed:
-            # Arithmetic shift from logical ones: ((x ^ S) >> n) - (S >> n).
-            s = _const(ctx, _SIGN64)
-            hi = _op(ctx, Op.SHR, _op(ctx, Op.XOR, a, s), n)
-            return normalize(ctx, _op(ctx, Op.SUB, hi, _op(ctx, Op.SHR, s, n)), t), t
+            # Arithmetic shift from logical ones: (x >> n) | (~(~0 >> n) & sign),
+            # sign = all ones for a negative x. A count of 64 or more leaves
+            # only the sign bits (SHR gives 0 there).
+            ones = _const(ctx, (1 << 64) - 1)
+            sign = _op(ctx, Op.SUB, _const(ctx, 0), _op(ctx, Op.SHR, a, _const(ctx, 63)))
+            fill = _op(ctx, Op.XOR, _op(ctx, Op.SHR, ones, n), ones)
+            r = _op(ctx, Op.OR, _op(ctx, Op.SHR, a, n), _op(ctx, Op.AND, fill, sign))
+            return normalize(ctx, r, t), t
         return normalize(ctx, _op(ctx, Op.SHR, a, n), t), t
 
     a, _ = ev(ctx, e.lhs, t)
@@ -1062,8 +1112,13 @@ def _is_list(ctx: CoroCtx, x) -> bool:
         return False
 
 
+#: a struct element of a collection: a nested list of its leaves, one int
+#: cell each (3h2; types.from_datatype admits only scalar leaves)
+_ROW = T(64, False, "list", elem=U64)
+
+
 def _cell(t: Optional[T]) -> int:
-    if t is not None and t.kind in COLLECTIONS:
+    if t is not None and (t.kind in COLLECTIONS or isinstance(t, StructT)):
         return HEAP_CELL_COLL
     return HEAP_CELL_STR if t is not None and t.kind == "string" else HEAP_CELL_INT
 
@@ -1087,7 +1142,41 @@ def _elem_value(ctx: CoroCtx, x, t: T) -> int:
     an owned string, or an owned collection (a nested one, F6.10c3)."""
     if t.kind in COLLECTIONS:
         return _list_value(ctx, x, t)
+    if isinstance(t, StructT):
+        return _row_value(ctx, _struct_value(ctx, x, t))
     return _owned(ctx, _eval_for(ctx, x, t), t)
+
+
+def _row_value(ctx: CoroCtx, p: _Place) -> int:
+    """Struct place *p* as a new nested heap list of its leaves (a struct
+    element of a collection, 3h2)."""
+    h = _const(ctx, 0)
+    for loc in p.locs:
+        h = _lheap(ctx, HEAP_PUSH_BACK, _ROW, h, _load_loc(ctx, loc))
+    return h
+
+
+def _probe_value(ctx: CoroCtx, x, t, temps: list) -> int:
+    """Element or key *x* of type *t* looked up (``in``, ``delete``): a struct
+    is a temporary nested list, appended to *temps* for the caller to free."""
+    if isinstance(t, StructT):
+        temps.append(_row_value(ctx, _struct_value(ctx, x, t)))
+        return temps[-1]
+    if t.kind in COLLECTIONS:
+        # a named collection is looked up as it is; a literal or a call
+        # result is a temporary (a list map key, 3h3)
+        if _is_list(ctx, x) and not isinstance(x, E.ExprCall):
+            return ev(ctx, x)[0]
+        temps.append(_list_value(ctx, x, t))
+        return temps[-1]
+    return _eval_for(ctx, x, t)
+
+
+def _row_place(ctx: CoroCtx, e, st: StructT) -> _Place:
+    """Struct element ``l[i]`` / ``m[k]`` of a collection, in place: leaf
+    *n* is cell *n* of the element's nested list (3h2). The index is
+    evaluated again at each leaf access."""
+    return _Place(st, [("row", (e, n)) for n in range(len(st.leaves))])
 
 
 def _list_value(ctx: CoroCtx, e, lt: T) -> int:
@@ -1098,7 +1187,7 @@ def _list_value(ctx: CoroCtx, e, lt: T) -> int:
             raise PssSemanticError(f"a {_tname(lt)} value is needed here", loc=_loc(e))
         h = _const(ctx, 0)
         for k, v in zip(e.keys, e.values):
-            kr = _owned(ctx, _eval_for(ctx, k, lt.key), lt.key)
+            kr = _elem_value(ctx, k, lt.key)
             vr = _elem_value(ctx, v, lt.elem)
             h = _lheap(ctx, HEAP_INSERT, lt, h, kr, vr)
         return h
@@ -1156,6 +1245,27 @@ def _list_slot(ctx: CoroCtx, e):
                         loc=_loc(e))
 
 
+def _coll_arg(ctx: CoroCtx, src, pt: T):
+    """Collection argument *src* of a parameter of type *pt*: ``(reg,
+    slot)``, the caller's handle and where it lives when *src* names a
+    collection (by handle, 20.3.2), else an owned value and None. An element
+    of a collection (``f(ll[0])``) is a copy stored back to it: storing it
+    frees the element, which the callee may have freed already."""
+    if isinstance(src, (E.ExprRefLocal, E.ExprAttribute, E.ExprSubscript)):
+        vt = type_of(ctx, src)
+        if (vt.kind, vt.elem, vt.key) == (pt.kind, pt.elem, pt.key):
+            try:
+                slot = _list_slot(ctx, src)
+            except LoweringError:
+                slot = None
+            if slot is not None:
+                r = ev(ctx, src)[0]
+                if slot[0] == "elem":
+                    r = _lheap(ctx, HEAP_COPY, pt, r)
+                return r, slot
+    return _list_value(ctx, src, pt), None
+
+
 def _list_replace(ctx: CoroCtx, loc, r: int, lt: T) -> None:
     """Store owned handle *r* to collection location *loc*, freeing its old value."""
     _lheap(ctx, HEAP_FREE, lt, _load_loc(ctx, loc))
@@ -1173,7 +1283,8 @@ def _list_free_scope(ctx: CoroCtx, scope: dict) -> None:
     locals) leave it: free them (a ``break`` or ``return`` skips this; the
     declaration frees a value left over)."""
     for v in scope.values():
-        if isinstance(v.type, T) and v.type.kind in COLLECTIONS and v.slot:
+        if (isinstance(v.type, T) and v.type.kind in COLLECTIONS and v.slot
+                and not v.borrowed):
             _list_replace(ctx, ("local", v.slot), _const(ctx, 0), v.type)
         elif isinstance(v.type, StructT) and v.locs is not None and _owns(v):
             for (_, t), loc in zip(v.type.leaves, v.locs):
@@ -1190,11 +1301,14 @@ def _list_free_fn(ctx: CoroCtx, fr, inner: bool = False) -> None:
         _list_free_scope(ctx, scope)
 
 
-def _index_of(ctx: CoroCtx, lt: T, x, owned: bool = False) -> int:
-    """List index or map key *x* (a key the map keeps is *owned*)."""
+def _index_of(ctx: CoroCtx, lt: T, x, owned: bool = False,
+              temps: Optional[list] = None) -> int:
+    """List index or map key *x* (a key the map keeps is *owned*; a
+    collection key only looked up may be a temporary, added to *temps*)."""
     if lt.kind == "map":
-        k = _eval_for(ctx, x, lt.key)
-        return _owned(ctx, k, lt.key) if owned else k
+        if owned:
+            return _elem_value(ctx, x, lt.key)
+        return _probe_value(ctx, x, lt.key, temps)
     if lt.kind == "set":
         raise PssSemanticError("a set has no index (7.9.5)", loc=_loc(x))
     return ev(ctx, x, I32)[0]
@@ -1205,8 +1319,12 @@ def _list_get(ctx: CoroCtx, e) -> Tuple[int, T]:
     a missing key = error."""
     lt = type_of(ctx, e.value)
     h, _ = ev(ctx, e.value)
-    i = _index_of(ctx, lt, e.slice)
-    return _owned(ctx, _lheap(ctx, HEAP_GET, lt, h, i), lt.elem), lt.elem
+    temps = []
+    i = _index_of(ctx, lt, e.slice, temps=temps)
+    r = _owned(ctx, _lheap(ctx, HEAP_GET, lt, h, i), lt.elem)
+    for t in temps:
+        _lheap(ctx, HEAP_FREE, _ROW, t)
+    return r, lt.elem
 
 
 def _list_set(ctx: CoroCtx, target, value) -> None:
@@ -1282,16 +1400,27 @@ def _list_method(ctx: CoroCtx, e, type_only: bool = False):
     if changes:
         slot = _list_slot(ctx, f.value)
     h, _ = ev(ctx, f.value)
-    regs = [h]
+    regs, temps = [h], []
     for a, x in zip(args, e.args):
         if a == "i":
             regs.append(ev(ctx, x, I32)[0])
         elif a in "kK":
             kt = lt.key if lt.kind == "map" else lt.elem
             regs.append(_elem_value(ctx, x, kt) if a == "K"
-                        else _eval_for(ctx, x, kt))
+                        else _probe_value(ctx, x, kt, temps))
         else:
             regs.append(_elem_value(ctx, x, lt.elem))
+    if res == "pop" and isinstance(lt.elem, StructT):
+        raise LoweringError(f"{f.attr}() of a struct element is not supported "
+                            f"by bc yet", loc=_loc(e))
+    if temps:
+        r = _lheap(ctx, sub, lt, *regs)
+        for t in temps:
+            _lheap(ctx, HEAP_FREE, _ROW, t)
+        if not changes:
+            return r, rt
+        _store_loc(ctx, slot, r)
+        return None, None
     if res == "size":
         return normalize(ctx, _lheap(ctx, HEAP_SIZE, lt, h), I32), I32
     if res == "pop":
@@ -1338,9 +1467,12 @@ def _list_in(ctx: CoroCtx, e) -> int:
     """``x in l`` / ``in s`` / ``in m.keys()`` (8.5.9): by value, strings by
     content; a collection a method made here is freed after."""
     lt = type_of(ctx, e.container)
-    v = _eval_for(ctx, e.value, lt.key if lt.kind == "map" else lt.elem)
+    temps = []
+    v = _probe_value(ctx, e.value, lt.key if lt.kind == "map" else lt.elem, temps)
     h, _ = ev(ctx, e.container)
     r = _lheap(ctx, HEAP_IN, lt, h, v)
+    for t in temps:
+        _lheap(ctx, HEAP_FREE, _ROW, t)
     if isinstance(e.container, E.ExprCall):
         _lheap(ctx, HEAP_FREE, lt, h)
     return r
@@ -1552,6 +1684,8 @@ def _comp_inst(ctx: CoroCtx, e) -> Optional[CompCtx]:
         if base is None:
             return None
         return _comp_sub(ctx, base, e.attr)
+    if isinstance(e, E.ExprSubscript) and isinstance(e.value, E.ExprSubscript):
+        return _comp_element_nd(ctx, e)
     if isinstance(e, E.ExprSubscript):
         base = _comp_inst(ctx, e.value.value) if isinstance(
             e.value, E.ExprAttribute) else None
@@ -1569,6 +1703,37 @@ def _comp_inst(ctx: CoroCtx, e) -> Optional[CompCtx]:
                                    loc=_loc(e))
         return _comp_sub(ctx, base, "%s[%d]" % (e.value.attr, k))
     return None
+
+
+def _comp_element_nd(ctx: CoroCtx, e) -> Optional[CompCtx]:
+    """``codecs[i][j]``: an element of a multi-dimensional component array
+    (PSS 3.1), each index known at lowering; keyed row-major like the layout."""
+    idx, v = [], e
+    while isinstance(v, E.ExprSubscript):
+        idx.insert(0, v.slice)
+        v = v.value
+    base = _comp_inst(ctx, v.value) if isinstance(v, E.ExprAttribute) else None
+    if base is None:
+        return None
+    dims = _comp_layout(ctx, base).dims.get(v.attr)
+    if dims is None:
+        return None
+    if len(idx) != len(dims):
+        raise LoweringError(f"component array {v.attr!r} has {len(dims)} "
+                            f"dimensions; {len(idx)} subscripts were given",
+                            loc=_loc(e))
+    ks = []
+    for x, n in zip(idx, dims):
+        k = _const_index(ctx, x)
+        if k is None:
+            raise LoweringError("an element of a multi-dimensional component "
+                                "array with a computed index is not supported "
+                                "by bc", loc=_loc(e))
+        if not 0 <= k < n:
+            raise PssSemanticError(f"index {k} is out of bounds of component "
+                                   f"array {v.attr!r} [{n}]", loc=_loc(e))
+        ks.append(k)
+    return _comp_sub(ctx, base, v.attr + "".join("[%d]" % k for k in ks))
 
 
 def _root_comp(ctx: CoroCtx, e) -> CompCtx:
@@ -1625,7 +1790,26 @@ def _const_index(ctx: CoroCtx, e) -> Optional[int]:
 
 
 def _comp_array(ctx: CoroCtx, e) -> Optional[Tuple[CompCtx, str, int]]:
-    """``(instance, name, count)`` if *e* names a component array."""
+    """``(instance, name, count)`` if *e* names a component array, or a row
+    ``codecs[1]`` of a multi-dimensional one (name ``codecs[1]``)."""
+    if isinstance(e, E.ExprSubscript) and getattr(ctx.lowerer, "comps", None) is not None:
+        idx, v = [], e
+        while isinstance(v, E.ExprSubscript):
+            k = _const_index(ctx, v.slice)
+            if k is None:
+                return None
+            idx.insert(0, k)
+            v = v.value
+        if not isinstance(v, E.ExprAttribute):
+            return None
+        base = _comp_inst(ctx, v.value)
+        dims = _comp_layout(ctx, base).dims.get(v.attr) if base is not None else None
+        if dims is None or len(idx) >= len(dims):
+            return None
+        if any(not 0 <= k < n for k, n in zip(idx, dims)):
+            raise PssSemanticError(f"index out of bounds of component array "
+                                   f"{v.attr!r} {dims}", loc=_loc(e))
+        return base, v.attr + "".join("[%d]" % k for k in idx), dims[len(idx)]
     if not isinstance(e, E.ExprAttribute) or getattr(ctx.lowerer, "comps", None) is None:
         return None
     if isinstance(e.value, E.TypeExprRefSelf) and _this_lookup(ctx, e.attr) is not None:
@@ -1656,20 +1840,115 @@ def _array_len(ctx: CoroCtx, e) -> Optional[int]:
 def _array_method(ctx: CoroCtx, e) -> Optional[Tuple[int, T]]:
     """``a.size()`` / ``a.sum()`` of a data array (7.9.2.2), else None: the
     size is a constant; the sum is an ``int`` (Table 8) adding every element
-    with 32-bit wrap, as the op-model targets' array_methods lowers it."""
+    with 32-bit wrap, as the op-model targets' array_methods lowers it; of
+    floats, a float64."""
     f = e.func
+    if isinstance(f, E.ExprAttribute) and f.attr in _ARRAY_TO_COLL:
+        return _array_to_coll(ctx, e)
     if e.args or not isinstance(f, E.ExprAttribute) or f.attr not in ("size", "sum"):
         return None
+    if f.attr == "size":
+        # an array of components or channels: its size is static (DT-ARR.15)
+        ca = _comp_array(ctx, f.value)
+        n = ca[2] if ca is not None else _chan_array_len(ctx, f.value)
+        if n is not None:
+            return _const(ctx, n), I32
     n = _array_len(ctx, f.value)
     if n is None:
         return None
     if f.attr == "size":
         return _const(ctx, n), I32
-    acc = _const(ctx, 0)
+    acc = _const(ctx, 0)                        # 0 and +0.0 have one encoding
+    if _array_elem_float(ctx, f.value):         # a float64 sum (Table 8)
+        for k in range(n):
+            r = _eval_for(ctx, E.ExprSubscript(value=f.value, slice=E.ExprConstant(value=k)),
+                          FLOAT64)
+            out = ctx.new_reg()
+            ctx.emit(Op.FARITH, (out, acc, r), imm=_FARITH[E.BinOp.Add])
+            acc = out
+        return acc, FLOAT64
     for k in range(n):
         r, _ = ev(ctx, E.ExprSubscript(value=f.value, slice=E.ExprConstant(value=k)), I32)
         acc = normalize(ctx, _op(ctx, Op.ADD, acc, r), I32)
     return acc, I32
+
+
+def _array_elem_float(ctx: CoroCtx, a) -> bool:
+    """Data array *a* holds floats."""
+    return type_of(ctx, E.ExprSubscript(value=a, slice=E.ExprConstant(value=0))).is_float
+
+
+#: data array methods that copy it into a collection (7.9.2.2)
+_ARRAY_TO_COLL = ("to_list", "to_set", "join", "str_from_chars")
+
+
+def _array_to_coll(ctx: CoroCtx, e, type_only: bool = False):
+    """``a.to_list()``, ``a.to_set()``, ``a.join(sep)``, ``a.str_from_chars()``
+    of a data array (7.9.2.2), else None: the elements are copied into a new
+    list (``str_from_chars`` keeps each one's low 8 bits), which is the result,
+    is turned into a set, or is joined into a string and freed."""
+    f = e.func
+    n = _array_len(ctx, f.value)
+    if n is None:
+        return None
+    et = type_of(ctx, E.ExprSubscript(value=f.value, slice=E.ExprConstant(value=0)))
+    if f.attr == "str_from_chars":
+        et = T(8, False)
+    lt = T(64, False, "list", elem=et)
+    if f.attr in ("to_list", "to_set"):
+        if e.args:
+            raise PssSemanticError(f"array {f.attr}() takes no arguments", loc=_loc(e))
+        rt = lt if f.attr == "to_list" else T(64, False, "set", elem=et)
+    else:
+        sub, ek, na = _LIST_TO_STR[f.attr]
+        if et.kind != ek:
+            raise PssSemanticError(f"{f.attr}() needs an array of "
+                                   + ("string" if ek == "string" else "integers")
+                                   + f", not of {_tname(et)}", loc=_loc(e))
+        if len(e.args) != na:
+            raise PssSemanticError(f"array {f.attr}() takes {na} argument"
+                                   + ("" if na == 1 else "s"), loc=_loc(e))
+        if na and not _is_string(ctx, e.args[0]):
+            raise PssSemanticError("join(): the connector must be a string", loc=_loc(e))
+        rt = STRING
+    if type_only:
+        return None, rt
+    h = _const(ctx, 0)
+    for k in range(n):
+        x = E.ExprSubscript(value=f.value, slice=E.ExprConstant(value=k))
+        v = normalize(ctx, ev(ctx, x)[0], et) if f.attr == "str_from_chars" \
+            else _elem_value(ctx, x, et)
+        h = _lheap(ctx, HEAP_PUSH_BACK, lt, h, v)
+    if f.attr == "to_list":
+        return h, rt
+    if f.attr == "to_set":
+        s = _lheap(ctx, HEAP_TO_SET, lt, h)
+        _lheap(ctx, HEAP_FREE, lt, h)
+        return s, rt
+    regs = [h] + ([ev(ctx, e.args[0])[0]] if na else [])
+    r = _lheap(ctx, sub, lt, *regs)
+    _lheap(ctx, HEAP_FREE, lt, h)
+    return r, rt
+
+
+def _comp_in(ctx: CoroCtx, x, ca) -> int:
+    """``x in arr`` over a component array (7.9.2): whether instance *x* is
+    one of its elements. Both sides are static instances, so the answer is a
+    constant; an element of *x* chosen by a run-time index is dispatched."""
+    base, name, n = ca
+    d = _dyn_index(ctx, x)
+    if d is not None:
+        out = ctx.new_reg()
+        _dispatch(ctx, d, lambda k: ctx.emit(
+            Op.MOV, (out, _comp_in(ctx, _subst(x, d[0], k), ca))))
+        return out
+    inst = _comp_inst(ctx, x)
+    if inst is None:
+        raise PssSemanticError(f"the left side of 'in' over component array "
+                               f"{name!r} must be a component instance",
+                               loc=_loc(x))
+    elems = {_comp_sub(ctx, base, "%s[%d]" % (name, k)).inst for k in range(n)}
+    return _const(ctx, int(inst.inst in elems))
 
 
 def _in(ctx: CoroCtx, e) -> int:
@@ -1678,6 +1957,9 @@ def _in(ctx: CoroCtx, e) -> int:
     known only at run time; a slice outside the array or with ``lo > hi``
     holds no elements."""
     c = e.container
+    ca = _comp_array(ctx, c)
+    if ca is not None:
+        return _comp_in(ctx, e.value, ca)
     terms: List[int] = []
     # The operands are context-determined, as in a comparison (8.5.9): the
     # value is evaluated at the type merged with every item's.
@@ -1782,7 +2064,9 @@ def _dyn_index(ctx: CoroCtx, e):
             arr = _comp_array(ctx, x.value)
             if arr is not None:
                 return x, arr[1], arr[2], "component array"
-            n = _array_len(ctx, x.value)
+            n = _chan_array_len(ctx, x.value)
+            if n is None:
+                n = _array_len(ctx, x.value)
             if n is not None:
                 return x, _path_name(x.value), n, "array"
     return None
@@ -1931,6 +2215,9 @@ def _place(ctx: CoroCtx, e) -> Optional[_Place]:
         name = "%s[%d]" % (e.value.attr, e.slice.value)
         if not _in_comp_fn(st) and name in st.struct_fields:
             return _sub_action_place(ctx, name, e)
+    if isinstance(e, E.ExprSubscript) and _is_list(ctx, e.value):
+        et = type_of(ctx, e.value).elem
+        return _row_place(ctx, e, et) if isinstance(et, StructT) else None
     if isinstance(e, E.ExprSubscript):
         base = _place(ctx, e.value)
         if base is None:
@@ -2041,6 +2328,9 @@ def _resolve_name(ctx: CoroCtx, e) -> Tuple[str, T, object]:
     if cd is not None:
         if cd[0] == "place":
             _not_scalar(cd[1].type, e)
+        if _holds_refs(cd[1]):
+            # numbered from the root, like a `ref` field (3h4)
+            _ref_rebase(ctx, 0, e, 0)
         return "comp", cd[1], cd[2]
     if isinstance(e, E.ExprSubscript):
         base = _place(ctx, e.value)
@@ -2098,6 +2388,9 @@ def _load_loc(ctx: CoroCtx, loc) -> int:
     kind, where = loc
     if kind == "elem":
         return _list_get(ctx, where)[0]
+    if kind == "row":
+        e, n = where
+        return _lheap(ctx, HEAP_GET, _ROW, _list_get(ctx, e)[0], _const(ctx, n))
     r = ctx.new_reg()
     if kind == "local":
         ctx.emit(Op.LD_LOCAL, (r, ctx.local_slot(where)))
@@ -2116,6 +2409,11 @@ def _store_loc(ctx: CoroCtx, loc, r: int) -> None:
         i = _index_of(ctx, lt, where.slice, owned=True)
         _store_loc(ctx, slot, _lheap(ctx, HEAP_SET, lt, h, i, r))
         return
+    if kind == "row":
+        # the element's nested list is never empty, so its handle stays
+        e, n = where
+        _lheap(ctx, HEAP_SET, _ROW, _list_get(ctx, e)[0], _const(ctx, n), r)
+        return
     if kind == "local":
         ctx.emit(Op.ST_LOCAL, (r, ctx.local_slot(where)))
     else:
@@ -2132,6 +2430,8 @@ def _struct_value(ctx: CoroCtx, e, want: Optional[StructT] = None) -> _Place:
             raise LoweringError("a struct literal needs a struct type from where "
                                 "it is used", loc=_loc(e))
         return _struct_literal(ctx, e, want)
+    if _cn(e) == "ExprIfExp":
+        return _struct_cond(ctx, e, want)
     p = _place(ctx, e)
     if p is None and isinstance(e, E.ExprCall):
         r, t = _call(ctx, e)
@@ -2141,9 +2441,39 @@ def _struct_value(ctx: CoroCtx, e, want: Optional[StructT] = None) -> _Place:
         raise LoweringError(f"{_cn(e)} is not a struct value bc can move "
                             f"(a struct variable, attribute or call)", loc=_loc(e))
     if want is not None and p.type.leaves != want.leaves:
+        n = len(want.leaves)
+        if (want.name is not None and want.name in p.type.bases
+                and p.type.leaves[:n] == want.leaves):
+            # a derived struct used as its base (8.3, 20.3.2): the base's
+            # members come first in the layout, so its leaves are a prefix
+            return _Place(want, p.locs[:n])
         raise PssSemanticError(f"struct {p.type.name or ''} is not assignment-"
                                f"compatible with struct {want.name or ''}", loc=_loc(e))
     return p
+
+
+def _struct_cond(ctx: CoroCtx, e, want: Optional[StructT]) -> _Place:
+    """``c ? a : b`` of structs or arrays (8.4.3): the chosen arm is copied
+    into a temporary; each arm takes *want*, so either may be a literal."""
+    t = want
+    if t is None:
+        t = type_of(ctx, e.body)
+        if not isinstance(t, StructT):
+            t = type_of(ctx, e.orelse)
+        if not isinstance(t, StructT):
+            raise LoweringError("a conditional of structs needs a struct type "
+                                "from where it is used", loc=_loc(e))
+    ps = proc_state(ctx)
+    ps.uniq += 1
+    place = _struct_locals(ctx, f"$if${ps.uniq}", t)
+    c, ct = ev(ctx, e.test)
+    brz = ctx.emit(Op.BRZ, (truth(ctx, c, ct), 0))
+    _copy(ctx, place, _struct_value(ctx, e.body, t))
+    br = ctx.emit(Op.BR, (0,))
+    _patch(ctx, brz, len(ctx.code))
+    _copy(ctx, place, _struct_value(ctx, e.orelse, t))
+    _patch(ctx, br, len(ctx.code))
+    return place
 
 
 def _array_literal(ctx: CoroCtx, e, want: StructT) -> _Place:
@@ -2326,7 +2656,43 @@ def _target_type(ctx: CoroCtx, target) -> T:
     return type_of(ctx, target)
 
 
+def _select_base(ctx: CoroCtx, e) -> Tuple[int, int, T]:
+    """(value, low bit) registers of part select *e*, and the type of what
+    it selects from; the value is cut to its own width, so the bits above
+    it read as 0 also when it is signed."""
+    v, bt = ev(ctx, e.value)
+    if bt.signed and bt.width < 64:
+        v = _op(ctx, Op.AND, v, _const(ctx, (1 << bt.width) - 1))
+    lo, _ = ev(ctx, e.base)
+    return v, lo, bt
+
+
+def _select_read(ctx: CoroCtx, e) -> int:
+    """``x[hi:lo]`` / ``x[i]`` (pssc ``bit_select`` made it an
+    ``ExprPartSelect``): shifted down and masked, unsigned (EX-SEL.7)."""
+    v, lo, _ = _select_base(ctx, e)
+    return _op(ctx, Op.AND, _op(ctx, Op.SHR, v, lo),
+               _const(ctx, (1 << e.width) - 1))
+
+
+def _select_write(ctx: CoroCtx, target, value) -> None:
+    """``x[hi:lo] = v``: read, modify, write ``x`` (EX-SEL.4); a compound
+    assignment reaches here as ``x[hi:lo] = x[hi:lo] op v``."""
+    m = (1 << target.width) - 1
+    vt = type_of(ctx, value).as_int()
+    # 8.7.2: the select's width propagates into the value, as in _assign
+    r, _ = ev(ctx, value, T(max(target.width, vt.width), vt.signed))
+    r = _op(ctx, Op.AND, r, _const(ctx, m))
+    v, lo, bt = _select_base(ctx, target)
+    keep = _op(ctx, Op.XOR, _op(ctx, Op.SHL, _const(ctx, m), lo), _const(ctx, -1))
+    out = _op(ctx, Op.OR, _op(ctx, Op.AND, v, keep), _op(ctx, Op.SHL, r, lo))
+    _store(ctx, target.value, normalize(ctx, out, bt), bt)
+
+
 def _assign(ctx: CoroCtx, target, value) -> None:
+    if isinstance(target, E.ExprPartSelect):
+        _select_write(ctx, target, value)
+        return
     if isinstance(target, E.ExprSubscript) and _is_list(ctx, target.value):
         _list_set(ctx, target, value)
         return
@@ -2418,13 +2784,19 @@ def _callee(ctx: CoroCtx, func) -> Tuple[Optional[str], Optional[str], Optional[
 
 
 def _lookup_function(ctx: CoroCtx, name: str, scope: Optional[str],
-                     comp: Optional[CompCtx] = None):
+                     comp: Optional[CompCtx] = None, loc=None):
     fns = ctx.lowerer.functions
     if scope == "pkg":
         return fns.get(name)
     comps = getattr(ctx.lowerer, "comps", None)
     if comp is not None and comps is not None:
         fn = comps.function(comp.type_qname, name, fns)
+        if fn is not None and scope == "self" and (fn.metadata or {}).get("static"):
+            # Static calls are not virtual: an inherited body calls the
+            # static its own type sees, not one a derived type shadows (20.2).
+            owner = _body_owner(ctx)
+            if owner is not None and owner in comps.types:
+                fn = comps.function(owner, name, fns) or fn
         # A package function called as a method's receiver (``f(x).size()``)
         # reaches here as ``self.f``: the component has none of that name.
         return fn if fn is not None or scope != "self" else fns.get(name)
@@ -2433,6 +2805,112 @@ def _lookup_function(ctx: CoroCtx, name: str, scope: Optional[str],
         st = proc_state(ctx)
         return fns.get(f"{st.component}::{name}") if st.component else None
     return None
+
+
+def _body_owner(ctx: CoroCtx) -> Optional[str]:
+    """The component type that declares the code being lowered: an inlined
+    or called function's, else the action's component; None in a
+    construction block or a package function."""
+    st = proc_state(ctx)
+    if st.fns:
+        fn = st.fns[-1].fn
+        k = next((k for k, v in ctx.lowerer.functions.items() if v is fn), None)
+        return k.rpartition("::")[0] if k and "::" in k else None
+    return st.component if st.comp_self is None else None
+
+
+def _super_function(ctx: CoroCtx, e):
+    """``super.f(...)`` in a component function: the ``f`` of the nearest base
+    of the type that declares the calling code, not an override of it (20.2);
+    None if *e* is not such a call."""
+    f = e.func
+    if not (isinstance(f, E.ExprAttribute) and isinstance(f.value, E.TypeExprRefSuper)):
+        return None
+    comps, owner = getattr(ctx.lowerer, "comps", None), _body_owner(ctx)
+    if comps is None or owner is None or owner not in comps.types:
+        raise LoweringError(f"call super.{f.attr}(): bc resolves super only in a "
+                            f"component function", loc=_loc(e))
+    for dt in reversed(comps.chain(owner)[:-1]):
+        fn = ctx.lowerer.functions.get("%s::%s" % (comps.qname_of(dt), f.attr))
+        if fn is not None:
+            return fn
+    raise PssSemanticError(f"super.{f.attr}(): no base of {owner} declares "
+                           f"function {f.attr!r}", loc=_loc(e))
+
+
+def _overrides(ctx: CoroCtx, name: str, fn) -> List[str]:
+    """``comp.f()`` in an action whose component type has several instances
+    in the tree: bc lowers the action once, so when a derived type overrides
+    ``f``, the call dispatches on the instance's type (INH.9). The concrete
+    types of those instances, or [] when every one reaches *fn*."""
+    lw, st = ctx.lowerer, proc_state(ctx)
+    if getattr(lw, "comp_tree", None) is None or st.component is None \
+            or (fn.metadata or {}).get("static") \
+            or lw.comps.function(st.component, name, lw.functions) is None:
+        return []           # a package function reached as ``self.f``
+    types = []
+    for i in lw.comp_tree.instances:
+        if lw.comps.is_a(i.type_qname, st.component) and i.type_qname not in types:
+            types.append(i.type_qname)
+    if all(lw.comps.function(q, name, lw.functions) is fn for q in types):
+        return []
+    return types
+
+
+def comp_type_tag(lowerer, qname: str) -> int:
+    """The value of an instance's :data:`TYPE_TAG` slot: its type's place in
+    the tree's instance order, from 1."""
+    tags = getattr(lowerer, "type_tags", None)
+    if tags is None:
+        tags = lowerer.type_tags = {}
+        for i in lowerer.comp_tree.instances:
+            tags.setdefault(i.type_qname, len(tags) + 1)
+    return tags[qname]
+
+
+def comp_type_slots(tree, lowerer) -> List[Tuple[int, int]]:
+    """``(absolute slot, tag)`` of each instance's :data:`TYPE_TAG` slot."""
+    out = []
+    for inst in tree.instances:
+        i = lowerer.comps.get(inst.type_qname).slot_of(TYPE_TAG)
+        if i is not None:
+            out.append((inst.base + i, comp_type_tag(lowerer, inst.type_qname)))
+    return out
+
+
+def _type_dispatch(ctx: CoroCtx, e, name: str, types: List[str]):
+    """``comp.f()`` inlined once per type of instance the action may run in,
+    the one that runs chosen by the instance's type tag."""
+    st = proc_state(ctx)
+    me = st.action_comp
+    at = _comp_layout(ctx, me).slot_of(TYPE_TAG)
+    if at is None:
+        raise LoweringError(f"call {name}(): action {st.action_type} runs in "
+                            f"instances of types that resolve {name} differently, "
+                            f"and bc finds no type tag to dispatch on", loc=_loc(e))
+    tag = ctx.new_reg()
+    ctx.emit(Op.LD_COMP, (tag, (me.slot + at) & 0xFFFFFFFF))
+    out, res, ends = ctx.new_reg(), [], []
+    for k, q in enumerate(types):
+        last = k == len(types) - 1
+        if not last:
+            brz = ctx.emit(Op.BRZ, (_op(ctx, Op.CMP_EQ, tag,
+                                        _const(ctx, comp_type_tag(ctx.lowerer, q))), 0))
+        fn = ctx.lowerer.comps.function(q, name, ctx.lowerer.functions)
+        r, t = _inline(ctx, fn, e, CompCtx(q, me.slot, me.inst))
+        if isinstance(t, StructT):
+            raise LoweringError(f"call {name}(): a struct returned by a function "
+                                f"dispatched on the instance's type is not "
+                                f"supported by bc", loc=_loc(e))
+        if t is not None:
+            ctx.emit(Op.MOV, (out, r))
+        res.append(t)
+        if not last:
+            ends.append(ctx.emit(Op.BR, (0,)))
+            _patch(ctx, brz, len(ctx.code))
+    for j in ends:
+        _patch(ctx, j, len(ctx.code))
+    return (None, None) if res[0] is None else (out, res[0])
 
 
 def _action_function(ctx: CoroCtx, name: str, scope: Optional[str]):
@@ -2486,7 +2964,11 @@ def _call_type(ctx: CoroCtx, e) -> T:
     f = e.func
     if not e.args and isinstance(f, E.ExprAttribute) and f.attr in ("size", "sum") \
             and _array_len(ctx, f.value) is not None:
-        return I32
+        return FLOAT64 if f.attr == "sum" and _array_elem_float(ctx, f.value) else I32
+    if isinstance(f, E.ExprAttribute) and f.attr in _ARRAY_TO_COLL:
+        am = _array_to_coll(ctx, e, type_only=True)
+        if am is not None:
+            return am[1]
     lm = _list_method(ctx, e, type_only=True)
     if lm is not None:
         return lm[1]
@@ -2507,6 +2989,11 @@ def _call_type(ctx: CoroCtx, e) -> T:
         if fn.returns is None:
             raise LoweringError("a void call has no value", loc=_loc(e))
         return value_type(fn.returns, ctx.lowerer.types)
+    fn = _super_function(ctx, e)
+    if fn is not None:
+        if fn.returns is None:
+            raise PssSemanticError(f"void function {fn.name!r} has no value", loc=_loc(e))
+        return value_type(fn.returns, ctx.lowerer.types)
     name, scope, comp = _callee(ctx, e.func)
     if name is None:
         _no_callee(e)
@@ -2516,7 +3003,7 @@ def _call_type(ctx: CoroCtx, e) -> T:
         return _reg_type(ctx, name, comp, e)
     fn = (_action_function(ctx, name, scope)
           or (None if _import_first(ctx, name, scope)
-              else _lookup_function(ctx, name, scope, comp)))
+              else _lookup_function(ctx, name, scope, comp, _loc(e))))
     decl = (ctx.lowerer.imports.get(name)
             if scope in ("self", "pkg") and fn is None else None)
     if fn is None and decl is None:
@@ -2558,6 +3045,10 @@ def _call(ctx: CoroCtx, e) -> Tuple[Optional[int], Optional[T]]:
     xh = _exec_handle(ctx, e.func)
     if xh is not None:
         return _exec_handle_call(ctx, e, *xh)
+    fn = _super_function(ctx, e)
+    if fn is not None:
+        st = proc_state(ctx)
+        return _inline(ctx, fn, e, _self_comp(ctx) if _comp_code(st) else st.action_comp)
     name, scope, comp = _callee(ctx, e.func)
     if name is None:
         _no_callee(e)
@@ -2569,7 +3060,8 @@ def _call(ctx: CoroCtx, e) -> Tuple[Optional[int], Optional[T]]:
     afn = _action_function(ctx, name, scope)
     if afn is not None:
         return _inline(ctx, afn, e, action=True)
-    fn = None if _import_first(ctx, name, scope) else _lookup_function(ctx, name, scope, comp)
+    fn = None if _import_first(ctx, name, scope) else _lookup_function(ctx, name, scope, comp,
+                                                                       _loc(e))
     # An import is `self.f` called unqualified, and `pkg::f` called by its
     # qualified name: the front end names the import either way (ast2ir).
     if fn is None and scope in ("self", "pkg") and name in ctx.lowerer.imports:
@@ -2585,6 +3077,10 @@ def _call(ctx: CoroCtx, e) -> Tuple[Optional[int], Optional[T]]:
         # function runs in the root
         return _call_recursive(ctx, fn, e, None,
                                at=ctx.lowerer.comp_tree.instances[0])
+    if scope != "pkg" and comp is not None and comp is proc_state(ctx).action_comp:
+        types = _overrides(ctx, name, fn)
+        if types:
+            return _type_dispatch(ctx, e, name, types)
     return _inline(ctx, fn, e, comp if scope != "pkg" else None)
 
 
@@ -2599,12 +3095,18 @@ _CHAN_RET = {"try_put": BOOL, "try_get": BOOL, "get": "elem", "put": None}
 @dc.dataclass
 class _Chan:
     """A channel's slots in the component object (ir-core comp_tree):
-    ``count``, ``head`` and the ring ``bufs``, all static."""
+    ``count``, ``head`` and the ring ``bufs`` (each element's first slot; a
+    struct element has its leaves from there), all static."""
     name: str
     count: int
     head: int
     bufs: List[int]
-    elem: T
+    elem: Union[T, StructT]
+
+    def place(self, k: int) -> "_Place":
+        """Where struct element *k* of the ring lives."""
+        return _Place(self.elem, [("comp", self.bufs[k] + j)
+                                  for j in range(len(self.elem.leaves))])
 
 
 def _channel(ctx: CoroCtx, func) -> Optional[_Chan]:
@@ -2613,7 +3115,55 @@ def _channel(ctx: CoroCtx, func) -> Optional[_Chan]:
         return None
     if getattr(ctx.lowerer, "comps", None) is None:
         return None
-    x = func.value
+    x, k = func.value, None
+    if isinstance(x, E.ExprSubscript):
+        # an element of an array of channels, by a constant index (a run-time
+        # one is dispatched first: _dyn_index)
+        k = _const_index(ctx, x.slice)
+        if k is None:
+            return None
+        x = x.value
+    bn = _chan_base(ctx, x)
+    if bn is None:
+        return None
+    base, name = bn
+    lay = _comp_layout(ctx, base)
+    if k is not None:
+        n = _chan_array_len(ctx, x)
+        if not n:
+            return None
+        if not 0 <= k < n:
+            raise PssSemanticError(f"index {k} is out of bounds of channel "
+                                   f"array {name!r} [{n}]", loc=_loc(func))
+        name = "%s[%d]" % (name, k)
+    count = lay.slot_of(name + ".$count")
+    if count is None:
+        return None
+    bufs = [base.slot + i for i, (p, _) in enumerate(lay.slots)
+            if p.startswith(name + ".$buf") and p[len(name) + 5:].isdigit()]
+    if bufs:
+        elem = from_datatype(lay.slots[bufs[0] - base.slot][1].datatype)
+    else:
+        # a struct element: its leaves are ``<name>.$buf<k>.<path>``
+        bufs = [base.slot + i for i, (p, _) in enumerate(lay.slots)
+                if p.startswith(name + ".$buf")
+                and p[len(name) + 5:].split(".", 1)[0].isdigit()]
+        heads = {}
+        for at in bufs:
+            heads.setdefault(lay.slots[at - base.slot][0][len(name) + 5:]
+                             .split(".", 1)[0], at)
+        bufs = list(heads.values())
+        dt = lay.slots[count][1].field
+        dt = getattr(dt, "datatype", None)
+        if isinstance(dt, DataTypeArray):
+            dt = dt.element_type
+        elem = value_type(dt.element_type, ctx.lowerer.types)
+    return _Chan(name, base.slot + count, base.slot + lay.slot_of(name + ".$head"),
+                 bufs, elem)
+
+
+def _chan_base(ctx: CoroCtx, x) -> Optional[Tuple[CompCtx, str]]:
+    """``(instance, attribute name)`` for channel-like attribute path *x*."""
     if isinstance(x, E.ExprRefUnresolved):
         base, name = _self_comp(ctx), x.name
     elif isinstance(x, E.ExprAttribute):
@@ -2622,17 +3172,20 @@ def _channel(ctx: CoroCtx, func) -> Optional[_Chan]:
         base, name = _comp_inst(ctx, x.value), x.attr
     else:
         return None
-    if base is None:
+    return None if base is None else (base, name)
+
+
+def _chan_array_len(ctx: CoroCtx, x) -> Optional[int]:
+    """The element count of array of channels *x* (``ch``), or None."""
+    if getattr(ctx.lowerer, "comps", None) is None:
         return None
-    lay = _comp_layout(ctx, base)
-    count = lay.slot_of(name + ".$count")
-    if count is None:
+    bn = _chan_base(ctx, x)
+    if bn is None:
         return None
-    bufs = [base.slot + i for i, (p, _) in enumerate(lay.slots)
-            if p.startswith(name + ".$buf")]
-    elem = from_datatype(lay.slots[bufs[0] - base.slot][1].datatype)
-    return _Chan(name, base.slot + count, base.slot + lay.slot_of(name + ".$head"),
-                 bufs, elem)
+    lay, n = _comp_layout(ctx, bn[0]), 0
+    while lay.slot_of("%s[%d].$count" % (bn[1], n)) is not None:
+        n += 1
+    return n or None
 
 
 def _ring(ctx: CoroCtx, ch: _Chan, idx: int, emit_k) -> None:
@@ -2666,22 +3219,33 @@ def _chan_wait(ctx: CoroCtx, ch: _Chan, full: bool) -> None:
     _patch(ctx, br, len(ctx.code))
 
 
-def _chan_put(ctx: CoroCtx, ch: _Chan, v: int) -> None:
-    """Append *v* at ``(head + count) % depth``; the caller checked room."""
+def _chan_put(ctx: CoroCtx, ch: _Chan, v) -> None:
+    """Append *v* (a register, or a struct's place) at ``(head + count) %
+    depth``; the caller checked room."""
     n = _load_loc(ctx, ("comp", ch.count))
     h = _load_loc(ctx, ("comp", ch.head))
     at = _op(ctx, Op.MOD, _op(ctx, Op.ADD, h, n), _const(ctx, len(ch.bufs)))
-    _ring(ctx, ch, at, lambda k: _store_loc(ctx, ("comp", ch.bufs[k]), v))
+    if isinstance(ch.elem, StructT):
+        _ring(ctx, ch, at, lambda k: _copy(ctx, ch.place(k), v))
+    else:
+        _ring(ctx, ch, at, lambda k: _store_loc(ctx, ("comp", ch.bufs[k]), v))
     _store_loc(ctx, ("comp", ch.count), _op(ctx, Op.ADD, n, _const(ctx, 1)))
 
 
-def _chan_take(ctx: CoroCtx, ch: _Chan) -> int:
-    """Remove the element at ``head``; the caller checked one is there."""
-    out = ctx.new_reg()
+def _chan_take(ctx: CoroCtx, ch: _Chan):
+    """Remove the element at ``head`` (a register, or a struct copied to a
+    place of its own); the caller checked one is there."""
     n = _load_loc(ctx, ("comp", ch.count))
     h = _load_loc(ctx, ("comp", ch.head))
-    _ring(ctx, ch, h, lambda k: ctx.emit(
-        Op.MOV, (out, _load_loc(ctx, ("comp", ch.bufs[k])))))
+    if isinstance(ch.elem, StructT):
+        ps = proc_state(ctx)
+        ps.uniq += 1
+        out = _struct_locals(ctx, f"$chan${ps.uniq}", ch.elem)
+        _ring(ctx, ch, h, lambda k: _copy(ctx, out, ch.place(k)))
+    else:
+        out = ctx.new_reg()
+        _ring(ctx, ch, h, lambda k: ctx.emit(
+            Op.MOV, (out, _load_loc(ctx, ("comp", ch.bufs[k])))))
     _store_loc(ctx, ("comp", ch.head), _op(
         ctx, Op.MOD, _op(ctx, Op.ADD, h, _const(ctx, 1)), _const(ctx, len(ch.bufs))))
     _store_loc(ctx, ("comp", ch.count), _op(ctx, Op.SUB, n, _const(ctx, 1)))
@@ -2695,7 +3259,9 @@ def _channel_call(ctx: CoroCtx, ch: _Chan, e) -> Tuple[Optional[int], Optional[T
         raise PssSemanticError(f"channel {fn}() takes {want} argument"
                                f"{'s' if want != 1 else ''}", loc=_loc(e))
     if fn in ("put", "try_put"):
-        v = _eval_for(ctx, e.args[0], ch.elem)     # evaluated whether or not it fits
+        # evaluated whether or not it fits
+        v = (_struct_value(ctx, e.args[0], ch.elem) if isinstance(ch.elem, StructT)
+             else _eval_for(ctx, e.args[0], ch.elem))
         if fn == "put":
             _chan_wait(ctx, ch, full=True)
             _chan_put(ctx, ch, v)
@@ -2722,7 +3288,10 @@ def _channel_call(ctx: CoroCtx, ch: _Chan, e) -> Tuple[Optional[int], Optional[T
     ok = _op(ctx, Op.CMP_NE, _load_loc(ctx, ("comp", ch.count)), _const(ctx, 0))
     brz = ctx.emit(Op.BRZ, (ok, 0))
     out = _chan_take(ctx, ch)
-    _store(ctx, target, out, ch.elem)
+    if isinstance(ch.elem, StructT):
+        _copy(ctx, _struct_value(ctx, target, ch.elem), out)
+    else:
+        _store(ctx, target, out, ch.elem)
     _patch(ctx, brz, len(ctx.code))
     _chan_mark(ctx, ch, fn, out, ok)
     return ok, BOOL
@@ -2732,6 +3301,8 @@ def _chan_mark(ctx: CoroCtx, ch: _Chan, fn: str, val: int, ok: int = -1) -> None
     """Debug lowering: the channel operation ends at a NOP of its own (no
     branch lands on it), where the VM raises its ``chan`` event."""
     if ctx.lowerer.debug:
+        if isinstance(val, _Place):
+            val = -1                      # a struct: the event has no value
         ctx.chans.append((len(ctx.code), ctx.cur_src_ref, ch.name, fn, val, ok))
         ctx.emit(Op.NOP, src_ref=ctx.cur_src_ref)
 
@@ -2795,7 +3366,7 @@ def _float_library(ctx: CoroCtx, name: str, e):
 _FILE_FNS = {"file_open": CHANDLE, "file_close": None, "file_exists": BOOL,
              "file_write": None, "urandom": T(32, False), "urandom_range": T(32, False),
              "file_read": STRING, "file_read_lines": T(64, False, "list", elem=STRING),
-             "file_write_lines": None}
+             "file_write_lines": None, "format": STRING}
 
 
 def _std_base(name: str) -> str:
@@ -2811,6 +3382,8 @@ def _file_library(ctx: CoroCtx, name: str, e):
     if base == "file_write":
         _message(ctx, e, BUILTIN_FILE_WRITE)
         return None, None
+    if base == "format":
+        return _message(ctx, e, BUILTIN_FORMAT), STRING
     want = {"file_open": (STRING, None), "file_close": (CHANDLE,),
             "file_exists": (STRING,), "urandom": (),
             "urandom_range": (T(32, False), T(32, False)),
@@ -2912,8 +3485,7 @@ def _library_call(ctx: CoroCtx, name: str, scope, comp, e):
             raise PssSemanticError("make_handle_from_handle(handle, offset[, sub])",
                                    loc=_loc(e))
         h = _eval_for(ctx, e.args[0], CHANDLE)
-        off = _eval_for(ctx, e.args[1], U64)
-        return _op(ctx, Op.ADD, h, off), CHANDLE
+        return _offset_handle(ctx, h, e.args[1:]), CHANDLE
     if scope == "self" and name == "make_handle_from_claim":
         return _handle_from_claim(ctx, e), CHANDLE
     if scope == "self" and (name in _MEM or name == "addr_value"):
@@ -2960,7 +3532,22 @@ def _handle_from_claim(ctx: CoroCtx, e):
     h = _load_loc(ctx, claim.locs[sub[1]])
     if len(e.args) < 2:
         return h
-    return _op(ctx, Op.ADD, h, _eval_for(ctx, e.args[1], U64))
+    return _offset_handle(ctx, h, e.args[1:])
+
+
+def _offset_handle(ctx: CoroCtx, h: int, args) -> int:
+    """Handle *h* moved by ``offset[, sub]`` (21.13.4.1-2): added, or
+    subtracted when *sub* is true. A literal *sub* folds; a run-time one
+    moves by ``offset - 2 * sub * offset`` (sub is 0 or 1)."""
+    off = _eval_for(ctx, args[0], U64)
+    if len(args) < 2:
+        return _op(ctx, Op.ADD, h, off)
+    s = args[1]
+    if isinstance(s, E.ExprConstant) and isinstance(s.value, (bool, int)):
+        return _op(ctx, Op.SUB if s.value else Op.ADD, h, off)
+    sub = _eval_for(ctx, s, BOOL)
+    twice = _op(ctx, Op.SHL, _op(ctx, Op.MUL, sub, off), _const(ctx, 1))
+    return _op(ctx, Op.ADD, h, _op(ctx, Op.SUB, off, twice))
 
 
 def _addr_value_solve(ctx: CoroCtx, name: str, e):
@@ -3546,8 +4133,8 @@ def executors_of(lw) -> dict:
     for inst in tree.instances:
         mine = None
         for kind in ("init_down", "init_up"):
-            blk = comps.exec_block(inst.type_qname, kind)
-            for i, stmt in enumerate(getattr(blk, "body", None) or []):
+            body = [s for _, ss in comps.exec_parts(inst.type_qname, kind) for s in ss]
+            for i, stmt in enumerate(body):
                 path = _set_executor_path(stmt)
                 if path is not None:
                     sub = comps.get(inst.type_qname).subs.get(path)
@@ -3671,8 +4258,8 @@ def exec_groups(lw) -> list:
             groups[g.id].append(x.id)
 
         for kind in ("init_down", "init_up"):
-            blk = comps.exec_block(inst.type_qname, kind)
-            for stmt in getattr(blk, "body", None) or []:
+            body = [s for _, ss in comps.exec_parts(inst.type_qname, kind) for s in ss]
+            for stmt in body:
                 call = _add_executor_call(stmt)
                 if call is not None and call[1] is not None:
                     add(call[0], call[1], stmt)
@@ -3936,6 +4523,14 @@ def _ref_value(ctx: CoroCtx, e) -> Optional[CompCtx]:
 
 def _ref_var(ctx: CoroCtx, e) -> Optional[T]:
     """The type of *e* if it is a variable holding a component reference."""
+    if isinstance(e, E.ExprSubscript) and isinstance(e.value, E.ExprAttribute):
+        cd = _comp_data(ctx, e.value)
+        if cd is not None and _holds_refs(cd[1]):
+            _ref_rebase(ctx, 0, e.value, 0)     # refused here, not hidden by _is_list
+    if isinstance(e, E.ExprSubscript) and _is_list(ctx, e.value):
+        # an element of a list (or map) of references (3h4)
+        t = type_of(ctx, e.value).elem
+        return t if isinstance(t, T) and t.kind == "compref" else None
     name = None
     if isinstance(e, (E.ExprRefLocal, E.ExprRefUnresolved)):
         name = e.name
@@ -3953,6 +4548,14 @@ def _ref_var(ctx: CoroCtx, e) -> Optional[T]:
         cd = _comp_data(ctx, e)                 # a component's `ref` field
         t = cd[1] if cd is not None and cd[0] == "leaf" else None
     return t if isinstance(t, T) and t.kind == "compref" else None
+
+
+def _holds_refs(t) -> bool:
+    """*t* is a collection holding component references, at any depth."""
+    if not isinstance(t, T) or t.kind not in COLLECTIONS:
+        return False
+    return any(isinstance(x, T) and (x.kind == "compref" or _holds_refs(x))
+               for x in (t.elem, t.key))
 
 
 def _action_ref_static(ctx: CoroCtx, e) -> None:
@@ -4226,12 +4829,29 @@ def _import_call(ctx: CoroCtx, name: str, e):
     ret_t = (value_type(structs["return"], ctx.lowerer.types)
              if "return" in structs else None)
     n_res = len(ret_t.leaves) if isinstance(ret_t, StructT) else 0
+    outs = _import_outs(ctx, name, decl, e, ret_t)
+    if outs:
+        # `output`/`inout` arguments (20.4.1 d/e; FN-IMPORT.4): the host
+        # answers the result (if any), then each such argument's value, as
+        # for a struct result (host-abi.md "Output arguments").
+        n_res = (decl.get("ret_type") is not None) + len(outs)
     ret_reg = _VOID if n_res else ctx.new_reg()
     flags = INSTR_F_HAS_RET | (INSTR_F_BLOCKING if decl["blocking"] else 0)
     emit_import(ctx, name, decl["fn_id"], ret_reg, arg_regs, flags, loc=_loc(e),
                 n_res=n_res)
     ctx.lowerer.import_decls.setdefault(
         decl["fn_id"], {"fn": name, "blocking": decl["blocking"]})
+    if outs:
+        has_ret = decl.get("ret_type") is not None
+        if has_ret:
+            ret_reg = ctx.new_reg()
+            ctx.emit(Op.LD_RES, (ret_reg, 0))
+        for k, (a, src) in enumerate(outs):
+            r = ctx.new_reg()
+            ctx.emit(Op.LD_RES, (r, k + has_ret))
+            _store(ctx, a, r, src)
+        rt = decl.get("ret_type")
+        return (ret_reg, _import_ret_t(rt)) if has_ret else (ret_reg, U64)
     if isinstance(ret_t, StructT):
         st = proc_state(ctx)
         st.uniq += 1
@@ -4243,6 +4863,38 @@ def _import_call(ctx: CoroCtx, name: str, e):
         return res, ret_t
     rt = decl.get("ret_type")
     return ret_reg, (_import_ret_t(rt) if rt else U64)
+
+
+def _import_outs(ctx: CoroCtx, name: str, decl: dict, e, ret_t) -> list:
+    """``(argument, host value's type)`` of each ``output``/``inout``
+    argument of a call *e* to import *name*, in order; refused where bc
+    cannot write the host's value back."""
+    out_at = decl.get("out_at") or []
+    if not out_at:
+        return []
+    if isinstance(ret_t, StructT) or "return" in (decl.get("string_at") or []):
+        raise LoweringError(f"import {name!r} returns a struct or string and has "
+                            f"output/inout parameters: not supported by bc",
+                            loc=_loc(e))
+    outs = []
+    for i in out_at:
+        if i >= len(e.args):
+            continue
+        a = e.args[i]
+        if i in (decl.get("struct_at") or {}) or i in (decl.get("string_at") or []):
+            raise LoweringError(f"import {name!r} argument {i + 1} is an output/inout "
+                                f"struct or string: not supported by bc", loc=_loc(a))
+        if not isinstance(a, (E.ExprRefLocal, E.ExprRefField, E.ExprAttribute,
+                              E.ExprRefUnresolved, E.ExprSubscript)):
+            raise PssSemanticError(f"import {name!r} argument {i + 1} is an "
+                                   f"output/inout parameter: it must be a variable",
+                                   loc=_loc(a))
+        tt = _target_type(ctx, a)
+        at = (decl.get("arg_types") or [])[i:i + 1]
+        src = (FLOAT64 if tt.kind == "float" else
+               _import_ret_t(at[0]) if at else tt)
+        outs.append((a, src))
+    return outs
 
 
 def _inline(ctx: CoroCtx, fn, call, comp: Optional[CompCtx] = None,
@@ -4288,8 +4940,10 @@ def _inline(ctx: CoroCtx, fn, call, comp: Optional[CompCtx] = None,
         elif isinstance(pt, StructT):
             values.append((p.arg, pt, _struct_value(ctx, src, pt)))
         elif pt.kind in COLLECTIONS:
-            # a collection is passed by value: the parameter owns a copy
-            values.append((p.arg, pt, _list_value(ctx, src, pt)))
+            # a collection is passed by handle (20.3.2): the parameter holds
+            # the caller's, stored back as the body ends; a value (a literal,
+            # a result) is the parameter's own
+            values.append((p.arg, pt, _coll_arg(ctx, src, pt)))
         else:
             values.append((p.arg, pt, _eval_for(ctx, src, pt)))
 
@@ -4298,12 +4952,18 @@ def _inline(ctx: CoroCtx, fn, call, comp: Optional[CompCtx] = None,
                 ret_type=ret_t, ret_slot=None, comp=comp, action=action)
     st.fns.append(frame)
     st.scopes.append({})
+    back = []           # (parameter slot, caller's location) by handle
     try:
         for name, pt, r in values:
             if isinstance(pt, StructT):
                 _declare(ctx, name, pt, locs=r.locs)
                 continue
             v = _declare(ctx, name, pt)
+            if pt.kind in COLLECTIONS:
+                r, loc = r
+                v.borrowed = loc is not None
+                if loc is not None:
+                    back.append((v.slot, loc))
             ctx.emit(Op.ST_LOCAL, (r, ctx.local_slot(v.slot)))
         if isinstance(ret_t, StructT):
             st.uniq += 1
@@ -4328,6 +4988,10 @@ def _inline(ctx: CoroCtx, fn, call, comp: Optional[CompCtx] = None,
         for j in frame.returns:
             _patch(ctx, j, end)
         _list_free_scope(ctx, st.scopes[-1])        # collection parameters
+        for slot, loc in back:
+            r = ctx.new_reg()
+            ctx.emit(Op.LD_LOCAL, (r, ctx.local_slot(slot)))
+            _store_loc(ctx, loc, r)
     finally:
         _close_scope(ctx, st.scopes.pop())
         st.fns.pop()
@@ -4390,8 +5054,10 @@ def _call_recursive(ctx: CoroCtx, fn, call, comp,
                             f"{CALL_MAX_ARGS} parameters", loc=_loc(call))
     # A struct argument is one argument per leaf; the struct is the caller's
     # (20.3.2), so the callee hands its leaves back (LD_RES) and they are
-    # stored to it again: copy-in, copy-out (calls.md).
-    regs, outs = [], []
+    # stored to it again: copy-in, copy-out (calls.md). A collection is by
+    # handle too, handed back the same way; a value argument (a literal, a
+    # result) is freed after the call, as the callee borrows it.
+    regs, outs, temps = [], [], []
     for name, ann, src in params:
         pt = value_type(ann, types)
         if at is not None and not isinstance(pt, StructT) and pt.kind == "compref":
@@ -4406,7 +5072,17 @@ def _call_recursive(ctx: CoroCtx, fn, call, comp,
             if _may_write(fn.body, name):
                 outs.append(place)
         elif pt.kind in COLLECTIONS:
-            regs.append(_list_value(ctx, src, pt))  # the callee owns a copy
+            r, slot = _coll_arg(ctx, src, pt)
+            regs.append(r)
+            if _may_write(fn.body, name):
+                if slot is None:
+                    st = proc_state(ctx)
+                    st.uniq += 1
+                    slot = ("local", f"{fn.name}$carg${st.uniq}")
+                    temps.append((slot, pt))
+                outs.append(_Place(pt, [slot]))
+            elif slot is None or slot[0] == "elem":
+                temps.append((r, pt))
         else:
             regs.append(_eval_for(ctx, src, pt))
     ret_t = value_type(fn.returns, types) if fn.returns is not None else None
@@ -4437,6 +5113,8 @@ def _call_recursive(ctx: CoroCtx, fn, call, comp,
             ctx.emit(Op.LD_RES, (r, i))
             _store_loc(ctx, loc, r)
             i += 1
+    for t, pt in temps:
+        _lheap(ctx, HEAP_FREE, pt, _load_loc(ctx, t) if isinstance(t, tuple) else t)
     if res is not None:
         return res, ret_t
     return (rd, ret_t) if scalar else (None, None)
@@ -4526,9 +5204,11 @@ def _called_form(ctx: CoroCtx, fn, comp: Optional[CompCtx], at=None) -> int:
     i = 0
     for name, ann, _ in _params(fn, None):
         v = _declare(sub, name, value_type(ann, types))
-        v.borrowed = isinstance(v.type, StructT)
-        if isinstance(v.type, StructT) and _may_write(fn.body, name):
-            frame.out_places.append(_Place(v.type, list(v.locs)))
+        # a collection is the caller's too (by handle), handed back if written
+        v.borrowed = isinstance(v.type, StructT) or v.type.kind in COLLECTIONS
+        if v.borrowed and _may_write(fn.body, name):
+            frame.out_places.append(_Place(v.type, list(v.locs) if v.locs is not None
+                                           else [("local", v.slot)]))
         for loc in (v.locs if isinstance(v.type, StructT)
                     else [("local", v.slot)]):
             r = sub.new_reg()
@@ -4584,16 +5264,19 @@ def _eval_for(ctx: CoroCtx, value, dst: T) -> int:
     return assign_convert(ctx, r, src, dst)
 
 
-def _message(ctx: CoroCtx, e, fail: Optional[int] = None) -> None:
+def _message(ctx: CoroCtx, e, fail: Optional[int] = None) -> Optional[int]:
     """``message(verbosity, format, args...)`` -> IMPORT of the builtin sink.
 
     ``fail`` is the builtin of an ``error(format, args...)`` or a
     ``fatal(status, format, args...)``: the same message entry, its first slot
     the status (0 for ``error()``), and the run stops after it.
+    ``format(format, args...)`` (BUILTIN_FORMAT) is a print() whose text is
+    returned as a heap string: the register holding it.
     """
     what = ("message()" if fail is None else "print()" if fail == BUILTIN_PRINT
+            else "format()" if fail == BUILTIN_FORMAT
             else "file_write()" if fail == BUILTIN_FILE_WRITE else "error()/fatal()")
-    first = 0 if fail in (BUILTIN_ERROR_MSG, BUILTIN_PRINT) else 1
+    first = 0 if fail in (BUILTIN_ERROR_MSG, BUILTIN_PRINT, BUILTIN_FORMAT) else 1
     if len(e.args) < first + 1:
         raise PssSemanticError(
             "message() needs a verbosity and a format string" if fail is None
@@ -4631,8 +5314,14 @@ def _message(ctx: CoroCtx, e, fail: Optional[int] = None) -> None:
         raise PssSemanticError(f"{what}: {ex}", loc=_loc(e))
     for r, slot in zip(regs, slots):
         ctx.emit(Op.ST_LOCAL, (r, slot))
+    if fail == BUILTIN_FORMAT:
+        rd = ctx.new_reg()
+        emit_import(ctx, "format", fail, rd, [_const(ctx, idx)], INSTR_F_HAS_RET,
+                    loc=_loc(e))
+        return rd
     ctx.emit(Op.IMPORT, (BUILTIN_MESSAGE if fail is None else fail, _VOID,
                          _const(ctx, idx)))
+    return None
 
 
 def _target_code_note(ctx: CoroCtx, s) -> None:
@@ -4836,9 +5525,17 @@ def _lower_stmt(ctx: CoroCtx, s) -> None:
             # use it to hand the coroutine a result.
             ctx.emit(Op.RET, (ev(ctx, s.value)[0],))
             return
+        if st.block_exit is not None:               # 20.7.5: this block ends here
+            for scope in st.scopes[st.block_exit[0]:]:
+                _list_free_scope(ctx, scope)
+            st.block_exit[1].append(ctx.emit(Op.BR, (0,)))
+            return
         if st.exec_kind != "body":
             raise LoweringError(f"return in exec {st.exec_kind} is not supported by bc "
                                 f"(it would end the whole action)", loc=_loc(s))
+        if ctx.cov_sample is not None:              # the action completes: sample
+            from .coverage import lower_cov_sample
+            lower_cov_sample(ctx, ctx.cov_sample)
         ctx.emit(Op.RET)                            # 20.7.5: the exec ends here
         return
 
@@ -4926,7 +5623,12 @@ def _lower_stmt(ctx: CoroCtx, s) -> None:
         return
 
     if isinstance(s, S.StmtRandomize):
+        pre, post = _randomize_solve_execs(ctx, s)
+        for st in pre:
+            _lower_stmt(ctx, st)
         _lower_randomize(ctx, s)
+        for st in post:
+            _lower_stmt(ctx, st)
         return
 
     if isinstance(s, S.StmtTargetCode):
@@ -5086,6 +5788,26 @@ def _struct_dt(types, tt):
     """The IR struct type behind lowered struct type *tt*, or None."""
     return types.get(tt.name) or next(
         (t for t in types.values() if getattr(t, "name", None) == tt.name), None)
+
+
+def _randomize_solve_execs(ctx: CoroCtx, s):
+    """The ``pre_solve`` and ``post_solve`` statements of ``randomize``'s
+    struct targets (LRM 16.4.6.1, Ex 150): each target's in turn, a nested
+    struct's after its container's (16.4.12 e)."""
+    from zuspec.ir.core.expr_phase2 import ExprTuple
+    from zuspec.ir.core.xf.pss_lower.lower import solve_exec_stmts
+    targets = (list(s.target.elts) if isinstance(s.target, ExprTuple)
+               else [s.target])
+    types = ctx.lowerer.types
+    pre, post = [], []
+    for tgt in targets:
+        tt = _target_type(ctx, tgt)
+        dt = _struct_dt(types, tt) if isinstance(tt, StructT) else None
+        if dt is None:
+            continue
+        pre.extend(solve_exec_stmts(dt, "pre_solve", types, tgt) or [])
+        post.extend(solve_exec_stmts(dt, "post_solve", types, tgt) or [])
+    return pre, post
 
 
 def _rand_leaf(dt, path, types) -> bool:
@@ -5319,7 +6041,8 @@ def _lower_foreach(ctx: CoroCtx, s) -> None:
                     v = _declare(ctx, idx_name, I32)
                     v.const = k
                     ctx.emit(Op.ST_LOCAL, (_const(ctx, k), ctx.local_slot(v.slot)))
-                if it_name is not None and it_name != idx_name:
+                if (it_name is not None and it_name != idx_name
+                        and "%s[%d]" % (name, k) in _comp_layout(ctx, base).subs):
                     st.scopes[-1][it_name] = _Var(
                         slot="", type=U64,
                         comp=_comp_sub(ctx, base, "%s[%d]" % (name, k)))
@@ -5470,9 +6193,33 @@ def _match_cmp(ctx: CoroCtx, op: Op, subj: int, st_: T, value) -> int:
     return compare_regs(ctx, op, a, b, p)
 
 
+def _pattern_values(pat) -> list:
+    """The value expressions of a match pattern (bounds of a range included)."""
+    cn = _cn(pat)
+    if cn == "PatternAs":
+        return [] if pat.pattern is None else _pattern_values(pat.pattern)
+    if cn == "PatternOr":
+        return [x for p in pat.patterns for x in _pattern_values(p)]
+    if cn == "PatternValue":
+        v = pat.value
+        if _cn(v) == "ExprRange":
+            return [x for x in (v.lower, v.upper) if x is not None]
+        return [v]
+    return []
+
+
 def _lower_match(ctx: CoroCtx, s) -> None:
-    """20.7.10: exactly one arm matches; none -> default; neither is an error."""
-    subj, st_ = ev(ctx, s.subject)
+    """20.7.10: exactly one arm matches; none -> default; neither is an error.
+    The subject is evaluated, and compared, at the common type of the subject
+    and all the choices (20.7.10 b, 8.5.9.1), as for 'in'."""
+    st0 = st_ = type_of(ctx, s.subject)
+    if st_.kind in ("int", "float") and not isinstance(st_, StructT):
+        for case in s.cases:
+            for x in _pattern_values(case.pattern):
+                xt = type_of(ctx, x)
+                if xt.kind in ("int", "float") and not isinstance(xt, StructT):
+                    st_ = merge(st_, xt)
+    subj, st_ = ev(ctx, s.subject, st_) if st_ != st0 else ev(ctx, s.subject)
     arms, default = [], None
     for k, case in enumerate(s.cases):
         pred = _pattern_pred(ctx, case.pattern, subj, st_)
@@ -5544,13 +6291,12 @@ def lower_entry_function(symbol: str, lowerer):
     if fn is None:
         raise LoweringError(f"entry {symbol!r}: no such function")
     types = lowerer.types
+    why = _entry_refusal(fn, types)
+    if why is not None:
+        raise LoweringError(f"entry {symbol!r} {why}", loc=_loc(fn))
     params = []
     for pname, ann, _ in _params(fn, None):
         pt = value_type(ann, types)
-        if not isinstance(pt, StructT) and pt.kind in COLLECTIONS:
-            raise LoweringError(f"entry {symbol!r} takes a {pt.kind}: collections "
-                                f"across the host ABI are not supported by bc",
-                                loc=_loc(fn))
         if isinstance(pt, StructT):
             params += [(".".join((pname,) + path), lt.descriptor())
                        for path, lt in pt.leaves]
@@ -5558,12 +6304,7 @@ def lower_entry_function(symbol: str, lowerer):
             params.append((pname, pt.descriptor()))
     ret = None
     if fn.returns is not None:
-        rt = value_type(fn.returns, types)
-        if isinstance(rt, StructT) or rt.kind in COLLECTIONS:
-            what = "struct" if isinstance(rt, StructT) else rt.kind
-            raise LoweringError(f"entry {symbol!r} returns a {what}: not "
-                                f"supported by bc", loc=_loc(fn))
-        ret = rt.descriptor()
+        ret = value_type(fn.returns, types).descriptor()
     ctx = CoroCtx.create(lowerer, [], coro_name=f"$entry:{symbol}")
     comp = CompCtx(type_q, 0, 0) if type_q is not None else None
     proc_state(ctx).comp_self = comp
@@ -5573,10 +6314,28 @@ def lower_entry_function(symbol: str, lowerer):
     return idx, params, ret, type_q
 
 
+def _entry_refusal(fn, types) -> Optional[str]:
+    """Why the host cannot call *fn* as an entry (a collection parameter,
+    a struct or collection result: the host ABI moves scalars), or None.
+    The function stays callable from the model."""
+    for _, ann, _ in _params(fn, None):
+        pt = value_type(ann, types)
+        if not isinstance(pt, StructT) and pt.kind in COLLECTIONS:
+            return (f"takes a {pt.kind}: collections across the host ABI are "
+                    f"not supported by bc")
+    if fn.returns is not None:
+        rt = value_type(fn.returns, types)
+        if isinstance(rt, StructT) or rt.kind in COLLECTIONS:
+            what = "struct" if isinstance(rt, StructT) else rt.kind
+            return f"returns a {what}: not supported by bc"
+    return None
+
+
 def entry_function_symbols(lowerer) -> List[str]:
     """``<comp type>::<fn>`` for every target function with a body of every
     component type in the tree (its own or inherited; exec blocks are not
-    functions), in tree order: what ``entry_functions=["*"]`` expands to."""
+    functions; not those the host cannot call, see `_entry_refusal`), in tree
+    order: what ``entry_functions=["*"]`` expands to."""
     tree = getattr(lowerer, "comp_tree", None)
     if tree is None:
         return []
@@ -5592,6 +6351,8 @@ def entry_function_symbols(lowerer) -> List[str]:
                 meta = getattr(fn, "metadata", None) or {}
                 if meta.get("exec_kind") or not getattr(fn, "body", None):
                     continue
+                if _entry_refusal(fn, lowerer.types) is not None:
+                    continue    # not callable by the host; the model calls it
                 if fn.name not in names:
                     names.append(fn.name)
         out.extend(f"{inst.type_qname}::{n}" for n in names)
@@ -5621,6 +6382,8 @@ def lower_comp_init(tree, lowerer, blocks=None, name="$comp_init"):
     if blocks is None:
         for slot in comp_ref_slots(tree, lowerer):    # a `ref` field starts null
             ctx.emit(Op.ST_COMP, (_const(ctx, NULL_REF), slot))
+        for slot, tag in comp_type_slots(tree, lowerer):
+            ctx.emit(Op.ST_COMP, (_const(ctx, tag), slot))
     for blk in (tree.init if blocks is None else blocks):
         inst = tree.instances[blk.instance]
         st.comp_self = CompCtx(inst.type_qname, inst.base, inst.id)
@@ -5633,9 +6396,13 @@ def lower_comp_init(tree, lowerer, blocks=None, name="$comp_init"):
         n = ctx.cov_execs.get(key, 0)
         ctx.cov_execs[key] = n + 1
         ctx.cov_path = [blk.kind if n == 0 else f"{blk.kind}{n}"]
+        st.block_exit = (len(st.scopes), [])
         try:
             _lower_block(ctx, blk.stmts)
+            for j in st.block_exit[1]:
+                _patch(ctx, j, len(ctx.code))
         finally:
+            st.block_exit = None
             ctx.cur_src_ref = saved
     return CoroDescriptor(name=name, code=ctx.code,
                           blocks=[Block(idx=0, pc_start=0, pc_end=len(ctx.code),

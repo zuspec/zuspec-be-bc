@@ -109,18 +109,20 @@ def test_join_first_n_resumes_after_n_complete(n, resume):
     assert res.frames == 4
 
 
-def test_join_first_cancels_surplus_side_effects():
-    # FIRST(1) { (wait 1; a=1) ; (wait 10; b=2) } -- branch A wins at t=1; branch B
-    # is cancelled before its wait completes, so its write (b=2) never happens.
+def test_join_first_lets_the_surplus_run_on():
+    # FIRST(1) { (wait 1; a=1) ; (wait 10; b=2) }; c=3 -- branch A wins at t=1
+    # and the parent goes on (c=3); branch B is not cancelled (LRM join_first:
+    # only a run-time dependency on the first n), so its write lands at t=10.
     def timed_write(delay, idx, val):
         return SC.ScSeq(body=[_wait(delay), _set_field(idx, val)])
     coro = SC.ScCoroutine(name="root", body=[
         SC.ScPar(branches=[timed_write(1, 0, 1), timed_write(10, 1, 2)],
                  join_spec=JoinSpec(kind=JoinKind.FIRST, count=E.ExprConstant(value=1))),
+        _set_field(2, 3),
     ])
-    res = run_scenario([coro], obj=Obj(field_names=["a", "b"]))
-    assert res.fields == {"a": 1, "b": 0}     # B cancelled: b stays 0
-    assert res.now == 1                        # cancelled wait-10 never advances now
+    res = run_scenario([coro], obj=Obj(field_names=["a", "b", "c"]))
+    assert res.fields == {"a": 1, "b": 2, "c": 3}
+    assert res.now == 10
 
 
 def test_join_first_requires_constant_count():

@@ -1044,6 +1044,11 @@ class Activation:
         #: the root's stimulus id, which its nodes' ids start with
         self.stim = ""
         self.by_site: List[Optional[int]] = [None] * n
+        #: the site each started node was entered through (``enter_node``)
+        self.entered_by: List[Optional[int]] = [None] * n
+        #: 1e: node -> the object its buffer input picked (``id``), while
+        #: it holds its values; a node tied to it by ``==`` picks only that
+        self.pick_obj: List[Optional[int]] = [None] * n
         self.fired = [False] * len(table.sites)
         self.entered = [False] * len(table.scopes)
         # -- the claim table (B5, D-B12) --
@@ -1134,6 +1139,8 @@ class Activation:
             self.committed[d] = False
             self.started[d] = False
             self.by_site[d] = None
+            self.entered_by[d] = None
+            self.pick_obj[d] = None
         for st in t.subtree_sites[node]:
             self.fired[st] = False
         for sc in t.subtree_scopes[node]:
@@ -1154,6 +1161,9 @@ class Activation:
             self.attr_held.clear()
             self.attr_claimed.clear()
         self.started[node] = True
+        # A `with` on this traversal holds over the subtree from here on
+        # (``_in_force``), also for a compound action never solved itself.
+        self.entered_by[node] = site
         if site is not None:
             self.fired[site] = True
         if self.witness:
@@ -2020,10 +2030,22 @@ class Activation:
         if c.site == cur_site:
             return True
         if self.committed[target] or self.started[target]:
-            return self.by_site[target] == c.site and target != cur
+            via = self.by_site[target]
+            if via is None:
+                via = self.entered_by[target]
+            return via == c.site and target != cur
         return self._pending_site(target) == c.site
 
     # -- the solve -------------------------------------------------------------
+
+    def refuse_problems(self) -> None:
+        """Raise if no schedule of this entry can run (lowering's
+        FlowChecks, M8a6; a stream reference of the root, 4p)."""
+        probs = getattr(self.t.tree, "flow_problems", None)
+        if probs:
+            from zuspec.ir.core.xf.validate import UnsupportedConstructError
+            raise ScopeUnsatError(str(UnsupportedConstructError(
+                probs[0].message, loc=probs[0].loc)))
 
     def solve(self, node: int, site: Optional[int], seed: int, frame=None) -> Optional[int]:
         """Choose *node*'s values in its cone, with lookahead, and commit them.
@@ -2031,12 +2053,7 @@ class Activation:
         frame running the loop, above it. Returns an inferred node to run
         before *node* is solved again (M9a3), nothing committed; else None."""
         t = self.t
-        probs = getattr(t.tree, "flow_problems", None)
-        if probs:
-            # no schedule of this entry can run (lowering's FlowChecks, M8a6)
-            from zuspec.ir.core.xf.validate import UnsupportedConstructError
-            raise ScopeUnsatError(str(UnsupportedConstructError(
-                probs[0].message, loc=probs[0].loc)))
+        self.refuse_problems()
         cone = t.cones[t.cone_of[node]]
         self.by_site[node] = site
         planned = self.chains.pins_for(node) if self.plan_out else None
@@ -2128,30 +2145,50 @@ class Activation:
                 self.shape_inf.drop(node)
             var_of = {v.slot: i for i, v in enumerate(cone.vars) if v.node == node}
             tried = 0
-            for pid, obj in self._candidates(pk, seed):
+            same = {self.pick_obj[x] for x in self._same_obj(node)} - {None}
+            for combo in self._combos(picks, seed, same):
                 tried += 1
-                extra = [(var_of[pk.sel_slot], cone.vars[var_of[pk.sel_slot]], pid)]
-                extra += [(var_of[s], cone.vars[var_of[s]], val)
-                          for s, val in zip(pk.slots, obj[0]) if s in var_of]
+                extra = []
+                for q, pid, obj in combo:
+                    extra.append((var_of[q.sel_slot], cone.vars[var_of[q.sel_slot]], pid))
+                    extra += [(var_of[s], cone.vars[var_of[s]], val)
+                              for s, val in zip(q.slots, obj[0]) if s in var_of]
                 if self._attempt(node, cone, blob, pins + extra, seed,
                                  enabled=enabled):
-                    # every leaf is the object's, also those no constraint
-                    # reads (a handle its producer's exec set; bug 29)
-                    for s, val in zip(pk.slots, obj[0]):
-                        self.obj.set_field(s, val)
-                        self.dirty.append(s)
-                    self._picked(pid, obj)
-                    if id(obj) in self.obj_users:
-                        # bug 29: it holds the object's allocations while it runs
-                        self.obj_users[id(obj)][0] += 1
-                        self.node_objs.setdefault(node, []).append((pk.ref, pid, obj))
-                    if len(obj) > 3 and self.occ[node] is not None:
-                        self.plan.consume(obj[3], self.occ[node])
+                    consumed = set()
+                    for q, pid, obj in combo:
+                        # every leaf is the object's, also those no constraint
+                        # reads (a handle its producer's exec set; bug 29)
+                        for s, val in zip(q.slots, obj[0]):
+                            self.obj.set_field(s, val)
+                            self.dirty.append(s)
+                        self._picked(pid, obj)
+                        if id(obj) in self.obj_users:
+                            # bug 29: it holds the object's allocations while it runs
+                            self.obj_users[id(obj)][0] += 1
+                            self.node_objs.setdefault(node, []).append((q.ref, pid, obj))
+                        if len(obj) > 3 and self.occ[node] is not None \
+                                and id(obj) not in consumed:
+                            self.plan.consume(obj[3], self.occ[node])
+                        consumed.add(id(obj))
+                    self.pick_obj[node] = id(combo[0][2])
                     break
             else:
                 if self._untie(cone, enabled):
                     return self.solve(node, site, seed, frame)
-                p = self._infer_next(node, site, pk.infer_nodes, seed, frame, cone, pins)
+                # 4k2b2a: of several inputs, the first with nothing to pick
+                # (else the first an action can be inferred for) is blamed
+                pk = next((q for q in picks
+                           if next(self._candidates(q, seed), None) is None), None)
+                if pk is None:
+                    # 4k2b2b: fewer objects than inputs: the first input
+                    # without one of its own is fed next
+                    objs = {id(o) for q in picks for _, o in self._candidates(q, seed)}
+                    pk = picks[min(len(objs), len(picks) - 1)]
+                    if not pk.infer_nodes:
+                        pk = next((q for q in picks if q.infer_nodes), pk)
+                p = None if same else self._infer_next(node, site, pk.infer_nodes, seed,
+                                                       frame, cone, pins, pk=pk)
                 if p is not None:
                     return p
                 n = t.nodes[node]
@@ -2662,6 +2699,44 @@ class Activation:
         # pin a reuse compares, does not.
         return True
 
+    #: 4k2b2a: object combinations a node with several buffer inputs tries
+    PICK_COMBOS = 256
+
+    def _combos(self, picks, seed, same=()):
+        """The object for each of *picks* (a node's buffer inputs), as tuples
+        of ``(pick, pool, object)`` in the order they are tried: one input's
+        candidates (``_candidates``) as they are; for several (4k2b2a), each
+        input a different object first, then those that share one (a buffer
+        object may be read many times), at most ``PICK_COMBOS`` in all.
+        *same* (1e ties) holds the first input to those objects."""
+        if len(picks) == 1:
+            for pid, obj in self._candidates(picks[0], seed):
+                if not same or id(obj) in same:
+                    yield ((picks[0], pid, obj),)
+            return
+
+        def rec(i, used, distinct):
+            if i == len(picks):
+                yield ()
+                return
+            for pid, obj in self._candidates(picks[i], seed + i):
+                if i == 0 and same and id(obj) not in same:
+                    continue
+                if distinct and id(obj) in used:
+                    continue
+                for rest in rec(i + 1, used | {id(obj)}, distinct):
+                    yield ((picks[i], pid, obj),) + rest
+
+        n = 0
+        for distinct in (True, False):
+            for combo in rec(0, frozenset(), distinct):
+                if not distinct and len({id(o) for _, _, o in combo}) == len(combo):
+                    continue                 # tried in the first pass
+                if n >= self.PICK_COMBOS:
+                    return
+                n += 1
+                yield combo
+
     def _candidates(self, pk, seed):
         """The objects buffer input *pk* may pick: ``(pool, [values,
         consumers, _])`` for each object output to one of its pools by a
@@ -2734,17 +2809,22 @@ class Activation:
         instance.)"""
         t = self.t
         par = t.par.get(scope)
-        if par is None or faults.on("par-hoist"):
+        if faults.on("par-hoist"):
             return None
         for x in [x for x, sc in self.hoisted.items() if sc == scope]:
             del self.hoisted[x]
-        only = self._hoist_cands(scope)
+        tied = self._same_obj_cands(scope)
+        only = (self._hoist_cands(scope) if par is not None else frozenset()) | tied
         if not only:
             return None
         si = self.shape_inf
         for need in self._unfed(scope, seed, comp, par=only):
             c, st, infer_nodes, _, at, cone, pins = need
-            if not si.pending(c):
+            if c in tied:
+                # 1e: inputs tied by `==` are one object: its producers run
+                # before the parallel, so every branch finds it (Ex 191)
+                p = self._infer_next(*need, pre=True)
+            elif not si.pending(c):
                 snap, comps = si.snapshot(), dict(self.infer_comp)
                 if si._arrange(c, st, seed, cone, pins, comp=at.comp) is not None:
                     si.restore(snap)
@@ -2772,6 +2852,35 @@ class Activation:
                 self.hoisted[p] = scope
                 return p
         return None
+
+    def _same_obj(self, node: int) -> List[int]:
+        """1e: the nodes whose buffer input an ``==`` makes the same
+        object as *node*'s (ir-core ``tree.same_objects``); per table."""
+        t = self.t
+        by = t.__dict__.get("_same_obj")
+        if by is None:
+            by = t.__dict__["_same_obj"] = {}
+            for a, b in getattr(t.tree, "same_objects", None) or ():
+                by.setdefault(a, []).append(b)
+                by.setdefault(b, []).append(a)
+        return by.get(node, ())
+
+    def _same_obj_cands(self, scope: int) -> frozenset:
+        """1e: the traversals in parallel *scope*'s branches tied by
+        ``==`` to one in another branch, whose producers ``par_infer`` runs
+        before the parallel; per table."""
+        t = self.t
+        if not getattr(t.tree, "same_objects", None):
+            return frozenset()
+        memo = t.__dict__.setdefault("_same_obj_cands", {})
+        got = memo.get(scope)
+        if got is None:
+            sites = {t.sites[st][1]: st for st in t.scope_sites[scope]}
+            got = memo[scope] = frozenset(
+                c for c, st in sites.items()
+                if any(o in sites and t.concurrent(st, sites[o]) is not None
+                       for o in self._same_obj(c)))
+        return got
 
     def _hoist_cands(self, scope: int) -> frozenset:
         """The traversals in parallel *scope*'s branches that may have an
@@ -3068,7 +3177,22 @@ class Activation:
             self.attr_held = held & self.attr_claimed
         try:
             probed = set()
-            for st in t.scope_sites[scope]:
+            # 4h: a branch's own activity constraints (`select { d1; d2; }`,
+            # Ex 157) also bind traversals still to come after the select
+            inner = {scope, *t.scope_nested[scope]}
+            K = SC.ScopeConstraintKind
+            later = []
+            for cone in t.cones:
+                for c in cone.constraints:
+                    if c.kind != K.ACTIVITY or c.scope not in inner:
+                        continue
+                    for n in c.nodes:
+                        if n in targets or self.committed[n]:
+                            continue
+                        st = self._pending_site(n)
+                        if st is not None:
+                            later.append(st)
+            for st in list(t.scope_sites[scope]) + later:
                 node = t.sites[st][1]
                 if not self.scope_live(t.sites[st][2]) or node in probed:
                     continue
@@ -3231,7 +3355,7 @@ class Activation:
         return False
 
     def _infer_next(self, node, site, infer_nodes, seed, frame, cone, pins,
-                    pre: bool = False) -> Optional[int]:
+                    pre: bool = False, pk=None) -> Optional[int]:
         """M9a3: no completed object fits a buffer input of *node* (M9a5: or
         its state input's current object does not): the next of
         *infer_nodes* (``(instance, [node, ...])``) to run first -- None
@@ -3242,12 +3366,13 @@ class Activation:
         constraints and *node*'s can hold together (a probe solve); a
         writer whose object did not fit is turned off again (chronological
         retry). Inside an atomic block none is, unless *pre*: the block's
-        entry choosing them for it (M9a7)."""
+        entry choosing them for it (M9a7). *pk*: the buffer input's pick
+        to arrange for (4k2b2b)."""
         import random
         if not infer_nodes or (not pre and self._in_atomic(node, site)):
             return None
         if self.shape_inf.owns(infer_nodes):
-            return self.shape_inf.next(node, site, seed, frame, cone, pins)
+            return self.shape_inf.next(node, site, seed, frame, cone, pins, pk=pk)
         comp = getattr(frame, "comp", None)
         insts = [nids for k, nids in infer_nodes if k == comp]
         if not insts:
