@@ -1000,6 +1000,7 @@ class Activation:
         #: the run's heap, which a list a constraint reads is in (F6.10d)
         self.heap = heap
         self._bound_blobs: Dict[int, Optional[bytes]] = {}
+        self._leaf_memo: Dict[tuple, bool] = {}   # _leaf_ok
         #: rand variable name -> the value its node's solve chose
         self.solved: Dict[str, int] = {}
         if cache is None:
@@ -1019,6 +1020,11 @@ class Activation:
         #: readers whose flow ties are dropped, until they are solved or
         #: reset: a solve with them in force had no solution (``_untie``)
         self.flow_untied: set = set()
+        #: 3d2: per if branch scope, whether it is blocked (``_if_blocked``),
+        #: asked once per solve; and whether a probe of one is running
+        self.if_memo: Dict[int, bool] = {}
+        self.if_probe = False
+        self.solve_comp = None
         self.plan_out: Dict[int, list] = {}
         from .state_chain import StateChains
         self.chains = StateChains(self)
@@ -2017,6 +2023,8 @@ class Activation:
             return self.scope_live(c.scope)
         if c.kind == K.INFER:
             return True                        # its node runs (checked above)
+        if c.kind == K.IF_BLOCKED:
+            return self._if_blocked(c)
         if c.kind == K.FLOW:
             # a flow tie: until its reader is solved, which reads the object
             # itself (and may infer a producer of its own)
@@ -2056,7 +2064,10 @@ class Activation:
         self.refuse_problems()
         cone = t.cones[t.cone_of[node]]
         self.by_site[node] = site
+        self.if_memo.clear()
+        self.solve_comp = getattr(frame, "comp", None)
         planned = self.chains.pins_for(node) if self.plan_out else None
+        chained = planned
         shaped = (self.shape_inf.pins_for(node, cone)
                   if node in self.shape_inf.pins else None)
         if shaped is not None:
@@ -2148,13 +2159,21 @@ class Activation:
             same = {self.pick_obj[x] for x in self._same_obj(node)} - {None}
             for combo in self._combos(picks, seed, same):
                 tried += 1
+                if not all(self._leaf_ok(cone, blob, var_of[s], val)
+                           for q, _, obj in combo
+                           for s, val in zip(q.slots, obj[0]) if s in var_of):
+                    continue
                 extra = []
                 for q, pid, obj in combo:
                     extra.append((var_of[q.sel_slot], cone.vars[var_of[q.sel_slot]], pid))
                     extra += [(var_of[s], cone.vars[var_of[s]], val)
                               for s, val in zip(q.slots, obj[0]) if s in var_of]
-                if self._attempt(node, cone, blob, pins + extra, seed,
-                                 enabled=enabled):
+                # 4c2: the cone's last solution, if it chose this object's
+                # values (a compound's child its chain fed), else a solve
+                if (not apart and t.reuse
+                        and self._reuse(node, cone, enabled, pins + extra)) \
+                        or self._attempt(node, cone, blob, pins + extra, seed,
+                                         enabled=enabled):
                     consumed = set()
                     for q, pid, obj in combo:
                         # every leaf is the object's, also those no constraint
@@ -2176,6 +2195,17 @@ class Activation:
             else:
                 if self._untie(cone, enabled):
                     return self.solve(node, site, seed, frame)
+                # 3a: a state guard on the same action is met first, by an
+                # inferred state writer, as when it has no buffer input (M9a5);
+                # also for a node an arrangement placed (its pins are kept)
+                si = [x for _, by in getattr(t.tree.nodes[node], "state_infer", ()) for x in by]
+                if si and chained is None and not self._in_atomic(node, site):
+                    p = self.chains.next_writer(node, site, si, seed, frame, cone, pins,
+                                                enabled)
+                    if p is FALLBACK_CHAIN:
+                        p = self._infer_next(node, site, si, seed, frame, cone, pins)
+                    if p is not None:
+                        return p
                 # 4k2b2a: of several inputs, the first with nothing to pick
                 # (else the first an action can be inferred for) is blamed
                 pk = next((q for q in picks
@@ -2205,6 +2235,10 @@ class Activation:
                         else "no action can be inferred to produce one"))
                 if tried:
                     msg += self._pick_cut_hint(node, pk)
+                # 7: its state guard, which no chain of writers met (3a above)
+                why = self.chains.why(node) if si else ""
+                if why:
+                    msg += "; nor is its state input met: " + why
                 e = ScopeUnsatError(msg)
                 e.core = []
                 raise e
@@ -2603,6 +2637,27 @@ class Activation:
         w.taken.add(node)
         self.cache.reused += 1
         return True
+
+    def _leaf_ok(self, cone, blob, i, val) -> bool:
+        """Cone variable *i* may hold *val* under *blob* alone, so an object
+        with that leaf value is worth a solve (5b2): pinning one leaf of
+        no other pins, kept per value, rejects most of a full pool's stale
+        objects without a solve each. (More pins only remove values.)"""
+        from dv_solve.ctx import CompileUnsatError
+        if cone.id in self.t.array_cones:
+            return True
+        key = (cone.id, blob, i, val)
+        got = self._leaf_memo.get(key)
+        if got is None:
+            if len(self._leaf_memo) > 65536:
+                self._leaf_memo.clear()
+            try:
+                with self.cache.session(blob) as ctx:
+                    got = bool(ctx.pin(i, _domain_value(val, cone.vars[i])))
+            except CompileUnsatError:
+                got = True                   # the solve reports it
+            self._leaf_memo[key] = got
+        return got
 
     def _attempt(self, node, cone, blob, pins, seed, write: bool = True,
                  enabled=None):
@@ -3023,6 +3078,29 @@ class Activation:
                 self.entered[sc] = v
             for st, v in fired:
                 self.fired[st] = v
+
+    def _if_blocked(self, c: SC.ScScopeConstraint) -> bool:
+        """3d2: whether IF_BLOCKED constraint *c* (the negated condition of
+        the if branch ``c.scope``) is in force: while its owner, whose
+        values decide the condition, is not yet solved, and the branch,
+        not yet entered, is blocked as a select branch would be
+        (``_branch_blocked``: a traversal in it nothing can feed, or its
+        constraints cannot hold). Then the branch is not taken."""
+        sc = c.scope
+        if self.committed[c.owner] or self.if_probe or self.entered[sc] \
+                or faults.on("select-no-prune"):
+            return False
+        x = self.if_memo.get(sc)
+        if x is None:
+            if not self.scope_live(self.t.tree.scopes[sc].parent):
+                return False
+            self.if_probe = True
+            try:
+                x = self._branch_blocked(sc, 0, self.solve_comp) is not None
+            finally:
+                self.if_probe = False
+            self.if_memo[sc] = x
+        return x
 
     # -- select lookahead in a parallel (bug 26) -------------------------------
 
@@ -3484,6 +3562,7 @@ class Activation:
         if text:
             msg += "; " + text
         msg += self._state_cut_hint(node, pins, text)
+        msg += self._fed_hint(node)
         why = self.chains.why(node)
         if why:
             msg += "; " + why
@@ -3505,6 +3584,22 @@ class Activation:
                           for n in by[:4]) + (", ..." if len(by) > 4 else "")
         return ("; %s output %s without lookahead to this input's constraints (%s)"
                 % (names, "it" if len(by) == 1 else "them", self.CUT_DOC))
+
+    def _fed_hint(self, node) -> str:
+        """4a3: *node* runs in an arrangement for a consumer's buffer input
+        that no completed object satisfied: that input, and the traversals
+        whose objects it did not pick. "" otherwise."""
+        t = self.t
+        c = self.shape_inf.feeding.get(node)
+        pk = next((q for q in t.nodes_picks[c]
+                   if any(node in ns for _, ns in q.infer_nodes)), None) \
+            if c is not None else None
+        if pk is None:
+            return ""
+        n = t.nodes[c]
+        return ("; it was inferred for buffer input %r of traversal %r (%s), which no "
+                "object output so far satisfies" % (pk.ref, n.path or "<root>", n.type_qname)
+                + self._pick_cut_hint(c, pk))
 
     #: What an inexact-cut hint points the reader to.
     CUT_DOC = "an inexact cut, pssc docs/design/cut-points.md §3"

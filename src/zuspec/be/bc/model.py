@@ -1525,7 +1525,7 @@ class ZbcModel:
         return rec.to_bytes()
 
     _NONE = 0xFFFFFFFF
-    _CON_KINDS = ("type", "activity", "with", "comp", "infer", "flow")
+    _CON_KINDS = ("type", "activity", "with", "comp", "infer", "flow", "if_blocked")
 
     def _serialize_activations(self) -> bytes:
         """ACT: each activation's tree (nodes, scopes, sites, cones, pools),

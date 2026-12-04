@@ -78,6 +78,9 @@ class ShapeInfer:
         self.pins: Dict[int, Dict[int, int]] = {}
         #: consumer -> why its arrangement failed (the error's text)
         self.failed: Dict[int, str] = {}
+        #: hidden node -> the consumer it last ran for (4a3: its error names
+        #: the producers whose objects the consumer did not pick)
+        self.feeding: Dict[int, int] = {}
         #: (shape node) -> (template buffer, n vars, slots its constraints
         #: read); per table
         self._tmpl = act.t.__dict__.setdefault("_shape_tmpl", {})
@@ -105,6 +108,7 @@ class ShapeInfer:
         if not q:
             return None
         p, vals, partners = q.pop(0)
+        self.feeding[p] = node
         self._start(p, vals)
         if partners:
             self.partner_of[p] = [self._start(*x[:2]) for x in partners]
@@ -255,8 +259,9 @@ class ShapeInfer:
             pool = None
             root = me.port(field) if me is not None else None
         # a producer whose claims cannot be granted now is left out (5.3:
-        # pinned against the instances held at the time of the solve)
-        by_key = {self.nodes[p]: p for p in nids if self._grantable(p, seed)}
+        # pinned against the instances held at the time of the solve),
+        # and one whose state input no current object or writer meets (4a3)
+        by_key = {self.nodes[p]: p for p in nids if self._runnable(p, seed)}
         names = ", ".join("%s (%s)" % (t.nodes[p].path, t.nodes[p].type_qname)
                           for p in by_key.values()) or "none"
         self.failed[node] = ("no arrangement of the actions that may be inferred "
@@ -270,6 +275,7 @@ class ShapeInfer:
             return None
         enabled = act._enabled(cone, node, site)
         rc, plan = None, None
+        self.last = None
         for growth in (["levels", "path"] if GROWTH == "levels" else [GROWTH]):
             try:
                 ctx = act.cache._compile(t.blob(cone, enabled))
@@ -286,10 +292,15 @@ class ShapeInfer:
             if rc != SOLVE_DEEPER:
                 break
         if plan is None:
-            self.failed[node] += {
-                SOLVE_LIMIT: ": not within %d inferred actions" % LIMIT,
-                SOLVE_UNSAT: ": none can, at any depth"}.get(
-                    rc, "" if rc is None else " (solve: %d)" % rc)
+            a, why = self.last or (None, "")
+            if rc == SOLVE_LIMIT and a is not None and a.full:
+                self.failed[node] += (": not within the %d inferred actions the solver "
+                                      "can hold" % len(a.instances))
+            else:
+                self.failed[node] += {
+                    SOLVE_LIMIT: ": not within %d inferred actions" % LIMIT,
+                    SOLVE_UNSAT: ": none can, at any depth" + why}.get(
+                        rc, "" if rc is None else " (solve: %d)" % rc)
             return None
         self.failed.pop(node, None)
         return plan
@@ -334,7 +345,7 @@ class ShapeInfer:
             got = []
             for c in port.cands:
                 key = (c.inst, c.action)
-                if c.explicit or key not in by_key or key == exclude:
+                if key not in by_key or key == exclude:
                     continue
                 op = shapes[key].port(c.field)
                 if op is None or not all(n in op.names for n in names):
@@ -368,13 +379,14 @@ class ShapeInfer:
             buf = tmpl[0]
             if buf is None:
                 continue
+            ranges = self._ranges(by_key[key], shapes[key])
             for role in ("chain", "partner"):
                 if not outs[role][key]:
                     continue            # nothing it may serve in this role
                 tid[(role, key)] = a.template(buf, outputs=outs[role][key], inputs={
                     f: v for f, v in ins[key].items()
                     if role == "chain" or shapes[key].port(f).kind != STREAM},
-                    fixed=self._fixed(tmpl))
+                    fixed=self._fixed(tmpl), ranges=ranges)
         for (key, field), (names, srv) in in_serving.items():
             stream = shapes[key].port(field).kind == STREAM
             for role in ("chain", "partner"):
@@ -387,12 +399,19 @@ class ShapeInfer:
                     a.offer(tid[(role, key)], field, [[value(x) for x in o] for o in offers])
         root_vars = [var_of[base + root.slots[root.names.index(n)]] for n in root_names]
         d = a.demand(root_vars, extends=[(tid[(r2, k2)], pn) for r2, k2, pn in root_serving
-                                         if (r2, k2) in tid])
-        rc = a.solve(seed=seed & _MASK64, max_restarts=act.cache.max_restarts,
-                     fair_pick=True)
+                                         if (r2, k2) in tid],
+                     ranges={v: var_range(cone.vars[v].width, cone.vars[v].signed)
+                             for v in root_vars
+                             if var_range(cone.vars[v].width, cone.vars[v].signed)})
+        try:
+            rc = a.solve(seed=seed & _MASK64, max_restarts=act.cache.max_restarts,
+                         fair_pick=True)
+        finally:
+            a.close()                   # the templates' own contexts
+        role_of = {v: rk for rk, v in tid.items()}
+        self.last = (a, self._reach_why(a, root_names, role_of, by_key))
         if rc != SOLVE_OK:
             return rc, None
-        role_of = {v: rk for rk, v in tid.items()}
         reads = set()
         con_vars = t.con_vars(cone)
         for i in enabled:
@@ -435,7 +454,7 @@ class ShapeInfer:
                 if sup is not None:
                     emit(sup, [outs["chain"][role_of[sup.tid][1]][pn][j] for j in want])
             b = t.nodes[p].base
-            vals = {b + sh.slots[i]: ctx.get_value(x.var(i)) & _MASK64 for i in sorted(mine)}
+            vals = {b + sh.slots[i]: a.get_value(x.var(i)) & _MASK64 for i in sorted(mine)}
             if role == "chain":
                 plan.append((p, vals, partners))
             return p, vals, partners
@@ -448,7 +467,7 @@ class ShapeInfer:
             # partner once solved
             part = emit(sup, outs["partner"][role_of[sup.tid][1]][pn])
             self.root[node] = ({base + root.slots[root.names.index(n)]:
-                                ctx.get_value(v) & _MASK64
+                                a.get_value(v) & _MASK64
                                 for n, v in zip(root_names, root_vars)}, [part])
         else:
             emit(sup, [outs["chain"][role_of[sup.tid][1]][pn][j]
@@ -479,6 +498,42 @@ class ShapeInfer:
             got = self._tmpl[p] = pre[p] if p in pre else shape_template(self.act.t, p, sh)
         return got
 
+    def _ranges(self, p, sh) -> Dict[int, Tuple[int, int]]:
+        """The declared (lo, hi) of each port leaf of hidden node *p*'s shape
+        *sh*, by template var: what the arrangement tracks the reach of."""
+        vs, _ = shape_vars(self.act.t, p, sh)
+        got = {}
+        for port in sh.ports:
+            for i in port.index:
+                r = var_range(vs[i].width, vs[i].signed)
+                if r is not None:
+                    got[i] = r
+        return got
+
+    def _reach_why(self, a, root_names, role_of, by_key) -> str:
+        """": the inferred producers reach ..." when the arrangement found the
+        demand out of every producer's reach (``unsat_reach``), else ""."""
+        if a.unsat_reach is None:
+            return ""
+        t = self.act.t
+        _, j, want, by_tid = a.unsat_reach
+
+        def span(iv):
+            return "nothing" if iv is None else (
+                "%d" % iv[0] if iv[0] == iv[1] else "%d..%d" % (iv[0], iv[1]))
+
+        if j is None:
+            return ": no producer of it can run at any depth"
+        leaf = root_names[j]
+        parts = []
+        for tid in sorted(by_tid):
+            rk = role_of.get(tid)
+            if rk is None:
+                continue
+            parts.append("%s %s" % (t.nodes[by_key[rk[1]]].type_qname, span(by_tid[tid])))
+        return ": the inferred producers reach %s %s (%s), and the input needs %s" % (
+            leaf, span(_hull(by_tid.values())), "; ".join(parts), span(want))
+
     def _fixed(self, tmpl) -> Dict[int, int]:
         """The values of a template's component attributes (G4d): fixed once
         the component tree is constructed, before any solve."""
@@ -486,11 +541,31 @@ class ShapeInfer:
         return {i: _domain_value(self.act.cobj.get_field(cs), SC.ScSolveVar(
             name="", var_id=i, slot=cs, width=w, signed=sg)) for i, cs, w, sg in tmpl[3]}
 
-    def _grantable(self, p, seed) -> bool:
+    def _runnable(self, p, seed, seen=None) -> bool:
+        """Whether hidden node *p* can run: its claims can be granted now
+        (:meth:`_grantable`), and its state inputs are met by their pools'
+        current objects or by a writer inferred for them that can itself
+        run (4a3: a producer whose state input is spent is left out)."""
+        t = self.act.t
+        if not self._grantable(p, seed):
+            return False
+        cone = t.cones[t.cone_of[p]] if p in t.cone_of else None
+        if cone is None or not any(v.node == p and v.live_from is not None
+                                   for v in cone.vars) \
+                or self._grantable(p, seed, state=True):
+            return True
+        si = [x for _, by in getattr(t.tree.nodes[p], "state_infer", ()) for x in by]
+        seen = set() if seen is None else seen
+        seen.add(p)
+        return any(self._runnable(w, seed, seen) for _, ws in si for w in ws
+                   if w not in seen)
+
+    def _grantable(self, p, seed, state=False) -> bool:
         """Whether hidden node *p*'s claims can be granted now: its cone
-        solved alone, with the claims held now pinned as at its own solve."""
+        solved alone, with the claims held now pinned as at its own solve;
+        *state*: also with its state inputs pinned to the current objects."""
         act, t = self.act, self.act.t
-        if not t.claims[p] or p not in t.cone_of:
+        if not (t.claims[p] or state) or p not in t.cone_of:
             return True
         cone = t.cones[t.cone_of[p]]
         pins = []
@@ -498,8 +573,14 @@ class ShapeInfer:
             pin = act._pin(v, p, None, probe=True)
             if pin is not None:
                 pins.append((i, v, pin))
-        # its cone is its own (no tie to another node): all of it is in force
-        enabled = tuple(range(len(cone.constraints)))
+        if state:
+            # its own constraints only: its cone may hold the writers inferred
+            # for it, whose links to it would bind its pinned input
+            enabled = tuple(i for i, c in enumerate(cone.constraints)
+                            if c.owner == p and c.kind.name in ("TYPE", "COMP"))
+        else:
+            # its cone is its own (no tie to another node): all of it is in force
+            enabled = tuple(range(len(cone.constraints)))
         return act._attempt(p, cone, t.blob(cone, enabled), pins, seed,
                             write=False) is not None
 
@@ -517,20 +598,11 @@ class ImageShapes:
         return self.table.get((inst, action))
 
 
-def shape_template(t, p, sh):
-    """Shape *sh* as a dv-solve template over its variables (var i is object
-    slot ``sh.slots[i]``) for hidden node *p* of table *t*: ``(blob, n vars,
-    the slots its constraints read, component reads)``. Its constraints but
-    soft and dist ones (an instance's own solve honours those), each non-rand
-    field it reads at its constant initial value (or free, when it has none:
-    see the module). A component attribute (G4d) is a variable the
-    arrangement fixes to its value in the shape's instance: component reads
-    are ``(var, component slot, width, signed)``. Needs the shape's
-    constraints, so it runs where the model is lowered; an image carries
-    its result (G7)."""
-    from dv_solve.ctx import SolveCtx  # noqa: F401  (the library loads)
-    from zuspec.solver.translate import TranslateError, builder_sink, translate
-    from zuspec.ir.core.xf.pss_lower.constraints import read_slots
+def shape_vars(t, p, sh):
+    """Shape *sh*'s variables for hidden node *p*: ``(solve vars, component
+    reads)``, var i being object slot ``sh.slots[i]``, typed from the
+    shape's problem or *p*'s cone (32-bit unsigned where neither types it).
+    Component reads are ``(var, component slot, width, signed)``."""
     b = t.nodes[p].base
     cone = t.cones[t.cone_of[p]] if p in t.cone_of else None
     cv = {v.slot - b: v for v in (cone.vars if cone is not None else ()) if v.node == p}
@@ -547,6 +619,35 @@ def shape_template(t, p, sh):
         vs.append(SC.ScSolveVar(name="$s%d" % i, var_id=i, slot=s,
                                 width=getattr(v, "width", 32) or 32,
                                 signed=bool(getattr(v, "signed", False))))
+    return vs, comp
+
+
+def var_range(width: int, signed: bool) -> Optional[Tuple[int, int]]:
+    """The declared (lo, hi) of a variable, or None past 63 bits (dv-solve
+    ranges are int64; such a leaf has no reach hull)."""
+    if width is None or width <= 0 or width > (64 if signed else 63):
+        return None
+    if signed:
+        return -(1 << (width - 1)), (1 << (width - 1)) - 1
+    return 0, (1 << width) - 1
+
+
+def shape_template(t, p, sh):
+    """Shape *sh* as a dv-solve template over its variables (var i is object
+    slot ``sh.slots[i]``) for hidden node *p* of table *t*: ``(blob, n vars,
+    the slots its constraints read, component reads)``. Its constraints but
+    soft and dist ones (an instance's own solve honours those), each non-rand
+    field it reads at its constant initial value (or free, when it has none:
+    see the module). A component attribute (G4d) is a variable the
+    arrangement fixes to its value in the shape's instance: component reads
+    are ``(var, component slot, width, signed)``. Needs the shape's
+    constraints, so it runs where the model is lowered; an image carries
+    its result (G7)."""
+    from dv_solve.ctx import SolveCtx  # noqa: F401  (the library loads)
+    from zuspec.solver.translate import TranslateError, builder_sink, translate
+    from zuspec.ir.core.xf.pss_lower.constraints import read_slots
+    b = t.nodes[p].base
+    vs, comp = shape_vars(t, p, sh)
     cons = [c for c in sh.constraints
             if not isinstance(c, (C.ConstraintSoft, C.ConstraintDist))]
     for s in sh.inputs:
@@ -566,4 +667,10 @@ def shape_template(t, p, sh):
     return buf, len(vs), frozenset(read_slots(sh.constraints)), tuple(comp)
 
 
-__all__ = ["ImageShapes", "LIMIT", "ShapeInfer", "shape_template"]
+def _hull(ivs):
+    """The hull of the intervals in *ivs* that are not None, or None."""
+    got = [iv for iv in ivs if iv is not None]
+    return (min(a for a, _ in got), max(b for _, b in got)) if got else None
+
+
+__all__ = ["ImageShapes", "LIMIT", "ShapeInfer", "shape_template", "shape_vars", "var_range"]

@@ -52,6 +52,8 @@ ENABLED = True
 #: writer, its inputs pinned) whose last solve proves there is no further
 #: output -- a refutation, which only the learning search makes reliably.
 EDGE_RESTARTS = 1000
+#: 4b2: plans tried for one whose end every later reader accepts
+LOOKAHEAD_TRIES = 8
 
 
 class _Writer:
@@ -148,7 +150,7 @@ class StateChains:
         args = (site, si, seed, frame, cone, pins, enabled)
         steps = self._plan(node, space, cur, args)
         if steps is None:
-            self.fail[node] = (space, self._reached, cone)
+            self.fail[node] = (space, self._reached, cone, node)
             return steps
         if steps is FALLBACK:
             self.fail[node] = (
@@ -224,7 +226,7 @@ class StateChains:
             return ""
         if isinstance(f, str):
             return f
-        space, reached, cone = f
+        space, reached, cone, node = f
         names, proto = [], []
         for k, pl in enumerate(space.pools):
             for w in space.writers:
@@ -247,7 +249,21 @@ class StateChains:
             at = ", ".join("%s=%s" % (names[j], space.states[s][j]) for j in shown)
             parts.append("%s: no step from %s%s" % (
                 self.act.t.nodes[w.node].type_qname, at, self._blocker(w, space, s, cone)))
-        return "the inferred writers reach: " + "; ".join(parts)
+        who = ", ".join(self.act.t.nodes[w.node].type_qname for w in space.writers)
+        return "the inferred writers (%s) reach: %s%s" % (
+            who, "; ".join(parts), self._demand(node, cone))
+
+    def _demand(self, node, cone) -> str:
+        """``", and it needs <constraints>"``: *node*'s own constraints on
+        its state inputs; "" when none is found."""
+        act, by_slot = self.act, self._state_pools()
+        path = act.t.nodes[node].path
+        leaves = {v.name[len(path) + 1:] if path and v.name.startswith(path + ".") else v.name
+                  for v in cone.vars if v.node == node and v.live_from in by_slot}
+        cons = [act._con_own(cone, i) for i, c in enumerate(cone.constraints)
+                if c.owner == node and c.kind.name in ("TYPE", "COMP")]
+        need = [c for c in cons if any(x in c for x in leaves) and ".initial" not in c]
+        return (", and it needs " + " and ".join(need)) if need else ""
 
     def _blocker(self, w, space, s, cone) -> str:
         """``": <constraints> (<file:line>)"`` of writer *w*'s own that rule
@@ -539,9 +555,11 @@ class StateChains:
         start = space.add(cur)
         bfs = [{start: 0}, [start]]
         self._reached = bfs[0]
+        avoid = []
 
         def at(H):
-            """A plan of at most H steps, or None."""
+            """A plan of at most H steps, or None; none ending in a state of
+            *avoid*."""
             dist = bfs[0]
             near = sorted(s for s, d in dist.items() if d <= H)
             ix = {s: j for j, s in enumerate(near)}
@@ -558,6 +576,9 @@ class StateChains:
                     layers, labels, buf = _chain(ctx.n_vars, H, cur, reader, proto)
                     if ctx.add_constraint(ctypes.addressof(buf)) != 0:
                         return None
+                    for a in avoid:
+                        if ctx.add_constraint(ctypes.addressof(_block(layers[H], a))) != 0:
+                            return None
                     if first is not None and not ctx.pin(labels[0], first):
                         return None
                     if ctx.add_reach(layers, labels, states, edges) != 0:
@@ -602,7 +623,57 @@ class StateChains:
                 lo = mid
             else:
                 H, steps = len(shorter), shorter
+        # 4b2: the object the chain ends in is also read by readers after
+        # *node* (no tie puts them in its cone): of the plans this long, one
+        # whose end each of them accepts, if there is one (else the first)
+        later = self._later_readers(node, space)
+        for _ in range(LOOKAHEAD_TRIES if later else 0):
+            end = steps[-1][1]
+            if all(self._accepts(r, space, end, seed) for r in later):
+                break
+            avoid.append(end)
+            other = at(H)
+            if other is None:
+                break
+            steps = other
         return steps
+
+    def _later_readers(self, node, space) -> list:
+        """The nodes besides *node* that read a pool of *space* and are yet
+        to choose their values (with the activity's lookahead)."""
+        from . import faults
+        act, t = self.act, self.act.t
+        if not t.tree.lookahead or faults.on("no-lookahead"):
+            return []
+        slots = {s for pl in space.pools for s in pl.slots}
+        by_pool = self.__dict__.setdefault("_readers", {})
+        key = tuple(pl.id for pl in space.pools)
+        rs = by_pool.get(key)
+        if rs is None:
+            # pure readers: what follows a writer reads the writer's object
+            rs = by_pool[key] = sorted(
+                {v.node for c in t.cones for v in c.vars if v.live_from in slots}
+                - {n for n in range(len(t.nodes)) if t.state_writes[n]})
+        return [r for r in rs if r != node and not act.committed[r]
+                and act.node_live(r)]
+
+    def _accepts(self, r, space, end, seed) -> bool:
+        """Whether reader *r*'s own constraints accept the pools' objects
+        *end*."""
+        act, t = self.act, self.act.t
+        cone = t.cones[t.cone_of[r]]
+        enabled = tuple(i for i, c, _, _, own in t.gates(cone) if own and c.owner == r)
+        pins = []
+        for i, v in enumerate(cone.vars):
+            if v.node != r:
+                continue
+            for k, pl in enumerate(space.pools):
+                if v.live_from in pl.slots:
+                    pins.append((i, v, end[space.off[k] + pl.slots.index(v.live_from)]))
+        if not pins:
+            return True
+        return act._attempt(r, cone, t.blob(cone, enabled), pins, seed,
+                            write=False) is not None
 
 
 def _values(vs) -> str:
