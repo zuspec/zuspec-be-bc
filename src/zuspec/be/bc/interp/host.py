@@ -49,7 +49,7 @@ from typing import Any, Callable, List, Optional
 
 from .ops_proc import VMError
 
-#: run status (``pssvm_run``; value 2, the old IMPORT, is unused)
+#: run status (``zbrt_run``; value 2, the old IMPORT, is unused)
 DONE, REQS, WAIT, STOP, ERROR = 0, 1, 3, 4, -1
 STATUS_NAMES = {DONE: "DONE", REQS: "REQS", WAIT: "WAIT", STOP: "STOP",
                 ERROR: "ERROR"}
@@ -65,7 +65,7 @@ NO_EXECUTOR = 0xFFFFFFFF
 #: request (``ops_orch`` re-runs the instruction once it is completed)
 PARKED = object()
 
-#: notify kinds (``pssvm_notify``). Kind 1, the old ``N_IRQ``, is gone:
+#: notify kinds (``zbrt_notify``). Kind 1, the old ``N_IRQ``, is gone:
 #: an interrupt is an exported function call (``CallTable.start_function``;
 #: host-abi.md "Concurrent calls")
 N_CHAN = 2
@@ -95,7 +95,7 @@ _MISSING = object()
 
 
 class HostStateError(RuntimeError):
-    """A call made in the wrong state (``PSSVM_E_STATE``)."""
+    """A call made in the wrong state (``ZBRT_E_STATE``)."""
 
 
 @dataclass
@@ -129,7 +129,7 @@ class Request:
     #: WAIT: "TIME" (with ``delay`` engine units), "REQS" or "EVENT"
     on: str = ""
     delay: int = 0
-    #: ERROR: the ``pssvm_error`` fields, and the exception itself
+    #: ERROR: the ``zbrt_error`` fields, and the exception itself
     error: Optional[dict] = None
     exc: Optional[BaseException] = None
 
@@ -480,7 +480,7 @@ class HostCall:
 
     def notify(self, kind: int, id: int = 0, value: int = 0) -> None:
         """A host event; it takes effect at the next :meth:`run`. ``N_CHAN``
-        for an id with no EVENT row is refused at once (``PSSVM_E_ARGS``),
+        for an id with no EVENT row is refused at once (``ZBRT_E_ARGS``),
         unless an ``on_notify`` hook takes every notification."""
         if (kind == N_CHAN and self.on_notify is None
                 and not (0 <= id < len(self._events()))):
@@ -503,7 +503,7 @@ class HostCall:
     def string(self, idx: int) -> Optional[str]:
         """The text of model string ``idx`` (an import's string argument
         arrives as this index; host-abi.md "String arguments"), or None out
-        of range (``pssvm_string``)."""
+        of range (``zbrt_string``)."""
         strings = getattr(self.vm.model, "strings", None) or []
         return strings[idx] if 0 <= idx < len(strings) else None
 
@@ -953,7 +953,7 @@ class CallTable:
 
     def field(self, obj: int, name: str) -> int:
         """Field ``name`` of action object ``obj``, once no call on it runs
-        (``pssvm_call_field``)."""
+        (``zbrt_call_field``)."""
         return self.handles.field(obj, name)
 
     def pin(self, obj: int, path: str, value: str) -> None:

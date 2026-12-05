@@ -1,9 +1,9 @@
 # Engine host ABI
 
 Status: **pssc P3.1a (spec; pyvm seam P3.1b); request model revised in pssc
-full-PSS plan F5.1** · Version `PSSVM_ABI_VERSION = 2` (engines move to it in
+full-PSS plan F5.1** · Version `ZBRT_ABI_VERSION = 2` (engines move to it in
 F5.2 (pyvm) and F5.2b (C); until then they return 1 and keep one request per
-call, `ACCESS`/`IMPORT` statuses, and `pssvm_request`) · Authority: this file, then `zuspec.be.bc.interp` (pyvm) and `zuspec-rt-eng`
+call, `ACCESS`/`IMPORT` statuses, and `zbrt_request`) · Authority: this file, then `zuspec.be.bc.interp` (pyvm) and `zuspec-rt-eng`
 (native) · Companion to the pssc design (`pss-test-debug-env-design.md` §8.4,
 §10.3). Values: [value-abi.md](value-abi.md). Images: [zbc-format.md](zbc-format.md).
 Debugging: [debug-stub.md](debug-stub.md).
@@ -27,11 +27,11 @@ no SV**.
 
 | Handle | What | Lifetime |
 |---|---|---|
-| `pssvm_t` | an engine: one loaded image (one generation at a time), its component tree, its scheduler and time | `pssvm_load` … `pssvm_free` |
-| `pssvm_call_t` | one call into the image: an entry (action or component function) and every thread it spawns; also the call's completion object ([Completion](#completion)) | `pssvm_call_start` / `pssvm_call` … `pssvm_call_end` |
+| `zbrt_t` | an engine: one loaded image (one generation at a time), its component tree, its scheduler and time | `zbrt_load` … `zbrt_free` |
+| `zbrt_call_t` | one call into the image: an entry (action or component function) and every thread it spawns; also the call's completion object ([Completion](#completion)) | `zbrt_call_start` / `pssvm_call` … `zbrt_call_end` |
 | `pssvm_obj_t` | an object the host names: the root component (its tree), an instance under it, an action object ([Objects](#objects)) | `pssvm_new` / `pssvm_sub` … `pssvm_release` |
 
-All calls on one `pssvm_t` come from one host thread (DPI is single-threaded).
+All calls on one `zbrt_t` come from one host thread (DPI is single-threaded).
 Several calls may be live at once; each is driven by its own SV thread and
 they share the model (§10.3: parallel operations are SV threads). At most
 one of them is an action traversal; the rest are function calls
@@ -42,99 +42,98 @@ pyvm does today (FIFO ready order, [determinism.md](determinism.md)).
 ## Calls
 
 ```c
-int           pssvm_abi_version(void);                     /* 2 */
-pssvm_t      *pssvm_load(const uint8_t *img, size_t len, const char *opts);
-int           pssvm_construct(pssvm_t *e, const char *root_type,
+int           zbrt_abi_version(void);                     /* 2 */
+zbrt_t      *zbrt_load(const uint8_t *img, size_t len, const char *opts);
+int           zbrt_construct(zbrt_t *e, const char *root_type,
                               const uint8_t *args, size_t len);
-int           pssvm_fresh(pssvm_t *e, const char *root_type);
-pssvm_call_t *pssvm_call_start(pssvm_t *e, const char *entry, const char *comp_path,
+int           zbrt_fresh(zbrt_t *e, const char *root_type);
+zbrt_call_t *zbrt_call_start(zbrt_t *e, const char *entry, const char *comp_path,
                                const uint8_t *args, size_t len, uint64_t seed);
-pssvm_call_t *pssvm_call_start_obj(pssvm_t *e, const char *entry, const char *comp_path,
+zbrt_call_t *zbrt_call_start_obj(zbrt_t *e, const char *entry, const char *comp_path,
                                    const uint8_t *args, size_t len, uint64_t seed,
                                    uint64_t *slots, uint32_t n_slots);
-int           pssvm_run(pssvm_call_t *h);                  /* → status below */
-const pssvm_req_t *pssvm_take(pssvm_call_t *h);            /* next new request, or NULL */
-int           pssvm_complete(pssvm_call_t *h, uint32_t req_id,
+int           zbrt_run(zbrt_call_t *h);                  /* → status below */
+const zbrt_req_t *zbrt_take(zbrt_call_t *h);            /* next new request, or NULL */
+int           zbrt_complete(zbrt_call_t *h, uint32_t req_id,
                              const uint8_t *data, size_t len);
-int           pssvm_set_time(pssvm_t *e, uint64_t now);    /* host clock, in ticks */
-size_t        pssvm_result(pssvm_call_t *h, uint8_t *buf, size_t cap);
-int           pssvm_call_field(pssvm_call_t *h, const char *name, uint64_t *out);
-void          pssvm_call_end(pssvm_call_t *h);
-int           pssvm_notify(pssvm_t *e, uint32_t kind, uint32_t id, uint64_t value);
-int           pssvm_set_irq(pssvm_t *e, const char *entry); /* the IRQ handler */
-int           pssvm_reload(pssvm_t *e, const uint8_t *img, size_t len, uint32_t flags);
-const char   *pssvm_error(pssvm_t *e, pssvm_call_t *h);    /* JSON, or NULL */
-void          pssvm_free(pssvm_t *e);
+int           pssvm_set_time(zbrt_t *e, uint64_t now);    /* host clock, in ticks */
+size_t        zbrt_result(zbrt_call_t *h, uint8_t *buf, size_t cap);
+int           zbrt_call_field(zbrt_call_t *h, const char *name, uint64_t *out);
+void          zbrt_call_end(zbrt_call_t *h);
+int           zbrt_notify(zbrt_t *e, uint32_t kind, uint32_t id, uint64_t value);
+int           zbrt_set_irq(zbrt_t *e, const char *entry); /* the IRQ handler */
+int           zbrt_reload(zbrt_t *e, const uint8_t *img, size_t len, uint32_t flags);
+const char   *zbrt_error(zbrt_t *e, zbrt_call_t *h);    /* JSON, or NULL */
+void          zbrt_free(zbrt_t *e);
 
 /* step 6 (pssc pssvm-plan): pyvm implements these; the C engine does not
  * yet (below, and "Linking" to "Completion") */
-pssvm_obj_t   pssvm_new(pssvm_t *e, const char *type, pssvm_obj_t parent,
+pssvm_obj_t   pssvm_new(zbrt_t *e, const char *type, pssvm_obj_t parent,
                         const uint8_t *args, size_t len, uint64_t seed);
-pssvm_obj_t   pssvm_sub(pssvm_t *e, pssvm_obj_t parent, const char *path);
-int           pssvm_release(pssvm_t *e, pssvm_obj_t obj);
-pssvm_call_t *pssvm_call(pssvm_t *e, pssvm_obj_t obj, const char *method,
+pssvm_obj_t   pssvm_sub(zbrt_t *e, pssvm_obj_t parent, const char *path);
+int           pssvm_release(zbrt_t *e, pssvm_obj_t obj);
+zbrt_call_t *pssvm_call(zbrt_t *e, pssvm_obj_t obj, const char *method,
                          const uint8_t *args, size_t len, uint64_t seed);
-int           pssvm_obj_field(pssvm_t *e, pssvm_obj_t obj, const char *name,
+int           pssvm_obj_field(zbrt_t *e, pssvm_obj_t obj, const char *name,
                               uint64_t *out);
-int           pssvm_link(pssvm_t *e, int32_t api, int64_t ctx,
+int           pssvm_link(zbrt_t *e, int32_t api, int64_t ctx,
                          pssvm_handler_fn fn, void *ud);
-int           pssvm_link_check(pssvm_t *e);                /* names what is missing */
-int           pssvm_add_listener(pssvm_t *e, pssvm_listener_fn fn, void *ud);
-int           pssvm_step(pssvm_t *e, uint32_t budget);    /* slices run */
-uint32_t      pssvm_pending(pssvm_t *e, uint64_t *next_time);  /* PSSVM_PEND_* */
-int           pssvm_done(pssvm_call_t *h);                 /* 1: DONE or ERROR */
-int           pssvm_status(pssvm_call_t *h);               /* DONE / ERROR */
-void          pssvm_on_done(pssvm_call_t *h, pssvm_done_fn fn, void *ud);
+int           pssvm_link_check(zbrt_t *e);                /* names what is missing */
+int           pssvm_add_listener(zbrt_t *e, pssvm_listener_fn fn, void *ud);
+int           pssvm_step(zbrt_t *e, uint32_t budget);    /* slices run */
+uint32_t      pssvm_pending(zbrt_t *e, uint64_t *next_time);  /* PSSVM_PEND_* */
+int           pssvm_done(zbrt_call_t *h);                 /* 1: DONE or ERROR */
+int           pssvm_status(zbrt_call_t *h);               /* DONE / ERROR */
+void          pssvm_on_done(zbrt_call_t *h, pssvm_done_fn fn, void *ud);
 ```
 
 (Step 7 renames the C calls `zbrt_*`; the shapes stay.)
 
-- **`pssvm_load`** checks the header and integrity ([zbc-format.md](zbc-format.md)
+- **`zbrt_load`** checks the header and integrity ([zbc-format.md](zbc-format.md)
   §Integrity) and reads `IDENT` (`api_hash`, `generation`) and `ENTRY`. `opts` is
   `key=value` pairs separated by `;` (`events=0x..`, `stub=1`; rt-eng reads
   `verbosity=N`: the highest `message()` level a run reports when no host is set), or NULL. NULL on
-  failure; `pssvm_error(NULL, NULL)` says why.
-- **`pssvm_construct`** builds the component tree under `root_type` (NULL: the
+  failure; `zbrt_error(NULL, NULL)` says why.
+- **`zbrt_construct`** builds the component tree under `root_type` (NULL: the
   image's root) and runs each `initialize()` with the constructor arguments
   (value ABI, one leaf per parameter as in `ENTRY.sig`). Construction must not
   yield: an access, a blocking import or a wait there is an error
   (`construct-yield`); a non-blocking import is called through its linked
-  handler ([Construction](#construction)); bind handles only. Returns 0, or -1 with `pssvm_error`.
-- **`pssvm_fresh`** drops the component tree and constructs it again (or for
+  handler ([Construction](#construction)); bind handles only. Returns 0, or -1 with `zbrt_error`.
+- **`zbrt_fresh`** drops the component tree and constructs it again (or for
   the first time): a clean model between tests. No call may be running.
-  The C engine also ships `pssvm_dpi.c`, these calls in the shapes SV DPI-C
+  The C engine also ships `zbrt_dpi.c`, these calls in the shapes SV DPI-C
   imports take (chandles, strings, the request field by field, call
   arguments staged one at a time); rt-eng's `zsp_rt_bc_pkg.sv` imports it.
-- **`pssvm_call_start`** looks `entry` up in `ENTRY` by name (`dev_c::put`, or an
+- **`zbrt_call_start`** looks `entry` up in `ENTRY` by name (`dev_c::put`, or an
   action's coroutine name), runs it in the instance at `comp_path` (`""` = the
   root; must be of `comp_type` or a type derived from it), with `args` encoded by
   the value ABI in `sig` order, and `seed` for its solves. It does not run
-  anything: the first `pssvm_run` does. **`pssvm_call_start_obj`** also gives
+  anything: the first `zbrt_run` does. **`zbrt_call_start_obj`** also gives
   an action entry its action object: `n_slots` fields (the action's layout,
   be-bc `Model.obj_layouts`) in `slots`, which the host owns and the call reads
-  and writes (`LD_FIELD`/`ST_FIELD`, a solve's write-back) until `pssvm_call_end`.
+  and writes (`LD_FIELD`/`ST_FIELD`, a solve's write-back) until `zbrt_call_end`.
   The entry name `$run_end` is reserved: it is no `ENTRY` but ends the run,
   running the tree's `exec run_end` blocks once (components.md) after the last
   action a simulation calls. It does nothing when the image has no run hooks or
-  no action has run; the C engine, which refuses images with hooks, treats it
-  as a call that returns at once.
-- **`pssvm_run`** runs the call's threads until the call needs the host, then
+  no action has run (a call that returns at once), on both engines.
+- **`zbrt_run`** runs the call's threads until the call needs the host, then
   returns a status. It is the only call that executes instructions.
-- **`pssvm_complete`** answers outstanding request `req_id`. `data` is the read
+- **`zbrt_complete`** answers outstanding request `req_id`. `data` is the read
   value or the function's result (value ABI; `len` 0 when there is none). The
-  next `pssvm_run` resumes the thread that asked, at the instruction after the
+  next `zbrt_run` resumes the thread that asked, at the instruction after the
   yield. Completing an unknown or dropped `req_id`, or with the wrong size, is
-  `PSSVM_E_STATE`.
-- **`pssvm_call_field`** (F5.6): after DONE of a call on an action entry, and
-  before `pssvm_call_end`, field `name` of its action object (the entry's `obj`
+  `ZBRT_E_STATE`.
+- **`zbrt_call_field`** (F5.6): after DONE of a call on an action entry, and
+  before `zbrt_call_end`, field `name` of its action object (the entry's `obj`
   layout names the fields; the field's index there is its slot) in `*out`.
-  `PSSVM_E_STATE`: the call is not DONE; `PSSVM_E_ARGS`: no such field (or no
-  object). DPI `pssvm_dpi_obj_field(h, name)`, py shim `Engine.obj_field(h,
+  `ZBRT_E_STATE`: the call is not DONE; `ZBRT_E_ARGS`: no such field (or no
+  object). DPI `zbrt_dpi_obj_field(h, name)`, py shim `Engine.obj_field(h,
   name)` and SV `engine.obj_field(h, name)` return the value, or 0 with the
   call's error set; a bench reads it in a `zsp_rt_bc_ctxt` subclass's
   `done(h, entry)` hook, which `call` runs at DONE before it ends the call.
-- **`pssvm_result`** copies the entry's return value (value ABI) after DONE;
-  returns its size (0: none). **`pssvm_call_end`** frees the call; ending a call
+- **`zbrt_result`** copies the entry's return value (value ABI) after DONE;
+  returns its size (0: none). **`zbrt_call_end`** frees the call; ending a call
   that is not DONE cancels its threads (as a cancelled branch: they never run
   again).
 
@@ -184,8 +183,8 @@ with `imm` = the argument count; the engine reads the staged values and
 consumes them when the call completes (a parked or yielded `IMPORT` runs
 again with them still staged). Calls of 0–2 arguments keep the inline form,
 so their images do not change. The request carries all the arguments the
-same way either way (`args`, `args_len`; `pssvm_dpi_req_nargs` /
-`pssvm_dpi_req_arg` on the SV side).
+same way either way (`args`, `args_len`; `zbrt_dpi_req_nargs` /
+`zbrt_dpi_req_arg` on the SV side).
 
 **Struct arguments (F6.4b).** An import parameter of a plain-data struct
 type is passed as one argument per leaf field, nested structs flattened in
@@ -193,7 +192,7 @@ declaration order, each a scalar like any other; the arity limit counts the
 leaves. The host gets copies: what it does with them does not change the
 caller's struct. The image's `imports` metadata lists the leaves'
 `(width, signed)` in `arg_types`, so a host sees only scalars, and the SV
-side reads them with `pssvm_dpi_req_arg` as for any call.
+side reads them with `zbrt_dpi_req_arg` as for any call.
 
 **Struct results (F6.4b2).** An import returning a plain-data struct is
 answered with one value per leaf, in the same order. The `IMPORT` carries
@@ -201,7 +200,7 @@ the leaf count in `imm` bits 8–15 (bits 0–7 stay the staged argument count)
 and no result register; the engine stages the host's values as a called
 function's results, and the caller reads them back with `LD_RES`
 (spec/calls.md "Structs"). The request has `has_ret` = 1 and `nret` = the
-leaf count; `pssvm_complete` takes `8 * nret` bytes, one little-endian u64
+leaf count; `zbrt_complete` takes `8 * nret` bytes, one little-endian u64
 per leaf (the Python hosts' `complete(req_id, value)` takes a sequence). The
 image's `imports` metadata lists the leaves' `(width, signed)` in
 `ret_types`. Scalar imports are unchanged (`nret` = 1, or 0 when void).
@@ -210,7 +209,7 @@ On the SV side (`zsp_rt_bc_pkg`), `zsp_rt_bc_req.nret` is the field count when i
 more than 1 (else 0: a scalar, or a one-field struct answered through the
 usual `ret`). The platform's `call_import` pushes the fields on
 `req.rets`; `zsp_rt_bc_ctxt` stages each with the engine's `set_ret(h, rid, i,
-v)` (DPI `pssvm_dpi_set_ret`, read as `pssvm_dpi_req_int(h, rid, "nret")`;
+v)` (DPI `zbrt_dpi_set_ret`, read as `zbrt_dpi_req_int(h, rid, "nret")`;
 pyhdl-if `ZspRtBcPy.set_ret`) before `complete`, whose `data` a struct
 result ignores. Fields are staged one call each because Verilator 5.052
 cannot compile an open array in a DPI import.
@@ -235,22 +234,22 @@ table's first `n_model_strings` entries). A string argument of an import
 crosses as that index, a scalar like any other; the lowered model's
 `imports` (`Model.imports`, in the API hash, and in the image's `IMPORT` rows) lists
 its position in `string_at`, and the host turns it into text
-with `pssvm_string(e, idx)` (NULL out of range; valid while `e` is). The
+with `zbrt_string(e, idx)` (NULL out of range; valid while `e` is). The
 Python hosts have `HostCall.string(idx)` (pyvm: `Model.strings[idx]`) and
 `Engine.string(idx)` (C engine through ctypes), both None out of range. In
 SV, `zsp_rt_bc::string_at(idx)` gives it ("" out of range): DPI
-`pssvm_dpi_string(e, idx)` on the C engine, the shim's `string_at` on pyvm.
+`zbrt_dpi_string(e, idx)` on the C engine, the shim's `string_at` on pyvm.
 
 **Heap strings (F6.9a; heap.md).** With run-time strings a string value is
 either that table index (bit 63 clear) or a heap string handle (bit 63 set;
 value-abi.md §3.1). An argument crosses as the slot value either way, and the
-same calls resolve both forms: `pssvm_string(e, v)`, `HostCall.string(v)`,
+same calls resolve both forms: `zbrt_string(e, v)`, `HostCall.string(v)`,
 `string_at(v)`. The text of a heap string is valid until the request
 completes; a host that keeps it copies it.
 
 **String results (F6.3b2).** An import declared to return a `string`
 answers with text, not a value: the host calls `pssvm_string_ret(e, req_id,
-i, text, len)` (`i` = result leaf, 0 for a scalar) before `pssvm_complete` (whose `data` is then ignored); the
+i, text, len)` (`i` = result leaf, 0 for a scalar) before `zbrt_complete` (whose `data` is then ignored); the
 engine makes a heap string from the bytes and the caller's result slot gets
 its handle. The Python hosts answer with `HostCall.ret_string(req_id, text, i)` (or
 `complete(req_id, text)` with a `str`, a struct's leaf as a `str` in its
@@ -285,7 +284,7 @@ pssc allows it (an extension, like the float fields above).
 
 ## Run status and requests
 
-`pssvm_run(h)` runs every ready thread of the call until none is ready. A
+`zbrt_run(h)` runs every ready thread of the call until none is ready. A
 thread that calls an API is suspended with a **request** added to the call's
 outstanding set; the other threads keep running. A thread has at most one
 request outstanding, so one thread's requests reach the host in program
@@ -293,22 +292,22 @@ order. An engine may choose to run fewer threads at once (the C engine keeps
 at most one request outstanding per call until M14); a host must not depend
 on either.
 
-`pssvm_run` returns, in this order of precedence:
+`zbrt_run` returns, in this order of precedence:
 
 | Status | Value | When | The host then |
 |---|---|---|---|
-| `PSSVM_ERROR` | -1 | a thread failed; the call is over | `pssvm_error(e, h)`, `pssvm_call_end` |
-| `PSSVM_STOP` | 4 | a debug stop (all-stop); `pssvm_dbg_stop` gives reason, thread, frame, coro, pc, depth, breakpoint ids | serves the debug stub until it resumes (`pssvm_dbg_resume`: continue or step), then `pssvm_run` (run again unresumed = continue) |
-| `PSSVM_REQS` | 1 | at least one new request since the last run | `pssvm_take` until NULL; starts each (in SV, a process each); runs again when any completes |
-| `PSSVM_DONE` | 0 | the entry returned and nothing is outstanding | `pssvm_result`, `pssvm_call_end` |
-| `PSSVM_WAIT` `TIME` | 3 | nothing ready; a timer is the earliest wake (`delay` ticks) | waits `delay` ticks **or** for a completion or notify, whichever is first; `pssvm_set_time`; runs again |
-| `PSSVM_WAIT` `REQS` | 3 | nothing ready, no timer, requests outstanding | waits for a completion, runs again |
-| `PSSVM_WAIT` `EVENT` | 3 | nothing ready or outstanding; threads wait on the host (or on another call) | waits for something it will `pssvm_notify`, or for another call to run, then `pssvm_run` |
-| `PSSVM_WAIT` `TURN` | 3 | a traversal not started: another traversal is active, or queued before it ([Concurrent calls](#concurrent-calls)); nothing ran | waits for a traversal to end (DONE or ERROR), then `pssvm_run` |
+| `ZBRT_ERROR` | -1 | a thread failed; the call is over | `zbrt_error(e, h)`, `zbrt_call_end` |
+| `ZBRT_STOP` | 4 | a debug stop (all-stop); `zbrt_dbg_stop` gives reason, thread, frame, coro, pc, depth, breakpoint ids | serves the debug stub until it resumes (`zbrt_dbg_resume`: continue or step), then `zbrt_run` (run again unresumed = continue) |
+| `ZBRT_REQS` | 1 | at least one new request since the last run | `zbrt_take` until NULL; starts each (in SV, a process each); runs again when any completes |
+| `ZBRT_DONE` | 0 | the entry returned and nothing is outstanding | `zbrt_result`, `zbrt_call_end` |
+| `ZBRT_WAIT` `TIME` | 3 | nothing ready; a timer is the earliest wake (`delay` ticks) | waits `delay` ticks **or** for a completion or notify, whichever is first; `pssvm_set_time`; runs again |
+| `ZBRT_WAIT` `REQS` | 3 | nothing ready, no timer, requests outstanding | waits for a completion, runs again |
+| `ZBRT_WAIT` `EVENT` | 3 | nothing ready or outstanding; threads wait on the host (or on another call) | waits for something it will `zbrt_notify`, or for another call to run, then `zbrt_run` |
+| `ZBRT_WAIT` `TURN` | 3 | a traversal not started: another traversal is active, or queued before it ([Concurrent calls](#concurrent-calls)); nothing ran | waits for a traversal to end (DONE or ERROR), then `zbrt_run` |
 
 Value 2 (the old `IMPORT`) is unused.
 
-`pssvm_req_t` is a plain struct:
+`zbrt_req_t` is a plain struct:
 
 | Field | What |
 |---|---|
@@ -316,7 +315,7 @@ Value 2 (the old `IMPORT`) is unused.
 | `api`, `fn` | API id (`mem` 0, or the import's own API, its `IMPORT` row's `api`: 16 up; 16 when the image has no row) and function id (an import's `fn_id`); `name` the function's PSS name (NULL when the image has no `IMPORT` entry for it) |
 | `blocking` | 1: may consume host time |
 | `addr` `size` `data` `kind` `reg_id` | `mem` only: `kind` r/w, `size` in bytes, `data` the value written |
-| `args` `args_len` `has_ret` `nret` `bound` | other APIs: `args` (value ABI), `has_ret` (the answer is `nret` u64s, else empty; `nret` > 1: a struct result), `bound` (`pssvm_bind`, below) |
+| `args` `args_len` `has_ret` `nret` `bound` | other APIs: `args` (value ABI), `has_ret` (the answer is `nret` u64s, else empty; `nret` > 1: a struct result), `bound` (`zbrt_bind`, below) |
 | `thread` | engine thread id (the debug stub's thread id) |
 | `executor` | index into the image's `EXEC` table; `0xFFFFFFFF`: none (the default) |
 | `stim_id` | the action run that made the request (F2.8) |
@@ -330,7 +329,7 @@ Rules:
 - **Out of order.** Outstanding requests may be completed in any order; each
   completion readies only its thread.
 - **Order the host may rely on**: per thread, program order; per executor,
-  issue order (the order `pssvm_take` gives). Across threads and executors,
+  issue order (the order `zbrt_take` gives). Across threads and executors,
   none. Whether an executor serves its requests one at a time (a FIFO) or
   overlaps them (a pipelined interface) is the host's choice; the engine sets
   no limit.
@@ -339,8 +338,8 @@ Rules:
   (`req_done {req, thread, t}`), so a run replays from its trace, and a
   scripted host that completes in a fixed order reproduces exactly.
 - **Time.** `delay` is in ticks (`IDENT.time_exp`, below). A host with a clock
-  calls `pssvm_set_time(e, now)` before each `pssvm_run` (never backwards:
-  `PSSVM_E_STATE`); timers due by `now` fire. A host without one (pyvm's sync
+  calls `pssvm_set_time(e, now)` before each `zbrt_run` (never backwards:
+  `ZBRT_E_STATE`); timers due by `now` fire. A host without one (pyvm's sync
   loop) never calls it; time then moves only by `WAIT TIME`, at once, which is
   virtual time.
 - **WAIT EVENT** is returned when every thread of the call waits on something
@@ -351,13 +350,13 @@ Rules:
   `select` or failed branch) leaves the request outstanding: the host is not
   asked to abort an API call (PSS has no abort; a later version may add a
   cancel notice the host may ignore). Its completion is accepted and
-  discarded. `pssvm_call_end` drops outstanding requests; completing one
-  afterwards is `PSSVM_E_STATE`.
+  discarded. `zbrt_call_end` drops outstanding requests; completing one
+  afterwards is `ZBRT_E_STATE`.
 - **Debug stops.** While stopped, completions are accepted and queued; the
   threads they ready run after resume. All-stop is unchanged.
 - **Errors are located failures.** One thread's error ends the call;
   outstanding requests are dropped as in cancellation, and the host lets
-  calls in flight finish. `pssvm_error` returns
+  calls in flight finish. `zbrt_error` returns
   `{"message", "src_ref", "file", "line", "col", "call", "thread"}` (the
   `VMError` fields, stamped at the innermost frame). An engine error never
   takes the host down; the engine stays usable for other calls.
@@ -398,7 +397,7 @@ step 7):
 | Variant | File | Engine | Links |
 |---|---|---|---|
 | pyvm | be-bc `share/sv/zsp_rt_bc_pkg.sv` (generated) | pyvm in the simulator's Python, through pyhdl-if and the shim `share/py/pssvm_dpi_shim.py` | `libpyhdl_if` |
-| C | rt-eng `share/sv/zsp_rt_bc_pkg.sv` (hand-written) | the C engine through `pssvm_dpi.c` | `libpssvm` |
+| C | rt-eng `share/sv/zsp_rt_bc_pkg.sv` (hand-written) | the C engine through `zbrt_dpi.c` | `libzbrt` |
 
 Both `` `include `` be-bc's `share/sv/zsp_rt_bc_common.svh` (so a build has
 be-bc's `share/sv` on +incdir): the run status and request record
@@ -493,8 +492,8 @@ not recognised.
 **The PSS face** (`pssvm_pkg`, pssc `share/sv`) imports
 `zsp_rt_bc_pkg`: `pssvm_report`/`pssvm_bench_fail` (to every engine
 loaded, `zsp_rt_bc_engines`), `pssvm_dbg_wait`, `pssvm_runner`, module
-`pssvm_dbg`. The C ABI keeps its `pssvm_*` names (`pssvm.h`,
-`libpssvm.so`, `pssvm_dpi_*`) until the C engine is picked up again.
+`pssvm_dbg`. The C ABI keeps its `pssvm_*` names (`zbrt.h`,
+`libzbrt.so`, `pssvm_dpi_*`) until the C engine is picked up again.
 
 ## Image sections for hosts
 
@@ -512,7 +511,7 @@ loaded, `zsp_rt_bc_engines`), `pssvm_dbg_wait`, `pssvm_runner`, module
 - `EXEC` (codegen/debug profiles): `zbc_exectab`, then `{path, type, trait}` per
   executor in instance order (row index = the id requests carry), `{path, trait,
   first, count}` per executor group and the u32 member ids (an executor may be
-  in several groups). `pssvm_exec_id(e, path)`, `pssvm_exec_path(e, id)`. An
+  in several groups). `zbrt_exec_id(e, path)`, `zbrt_exec_path(e, id)`. An
   action's frame takes the executor its component's static `set_executor` put in
   force (`EXEC_SET` at the body's start); branches and callees inherit it.
   **Every model has an executor** (owner ruling, 2026-11-26). The
@@ -535,20 +534,20 @@ loaded, `zsp_rt_bc_engines`), `pssvm_dbg_wait`, `pssvm_runner`, module
   order, `kind` 2 (`chan`, the notify kind that feeds it), `width`/`flags` bit
   0 its element's width and sign, and the component slots of its count, ring
   head and `depth` ring elements. The row index is the channel's id:
-  `pssvm_event_id(e, path)` (-1: none; py shim `Engine.event_id`, SV
+  `zbrt_event_id(e, path)` (-1: none; py shim `Engine.event_id`, SV
   `engine.event_id`). PSS has no event type, so there is no `event` kind;
   interrupts have no rows (the bench numbers them). A notify (below) for an
-  unlisted id is `PSSVM_E_ARGS` at once (F5.5a).
+  unlisted id is `ZBRT_E_ARGS` at once (F5.5a).
 - `IDENT` has `time_exp` (int32 in a u32): one tick is `10^time_exp` s
   (-12, ps, when the image has no IDENT or a 16-byte one; the debug profile
-  writes IDENT when `time_exp` is not -12). `pssvm_time_exp(e)` (py shim and
+  writes IDENT when `time_exp` is not -12). `zbrt_time_exp(e)` (py shim and
   SV `engine.time_exp()`). `WAIT TIME` is in ticks; the SV host converts
   with its `$timeprecision`; the DPI `set_time` that stamps trace events
   stays in fs. A run under two timescales gives the same trace in ticks
   (F5.7). No PSS construct emits `WAIT TIME` yet (PSS has no time
   statement); the unit is there for hand-built IR and later imports.
 
-After `DONE` of a `pssvm_call_start_obj` call, the host's `slots` hold the
+After `DONE` of a `zbrt_call_start_obj` call, the host's `slots` hold the
 action's solved values, and `pssvm_obj_field(e, entry, name)` gives a field's
 slot index (-1: none) from the layout the image carries (F5.6).
 
@@ -577,10 +576,10 @@ implements it; the C engine refuses what it does not, below.)
 - **One traversal at a time.** A call on an action entry is a
   **traversal**: the root activation, owning the pools, resources, claims
   and the cone solve. At most one is active per engine. A traversal started
-  while another is active **queues**: its `pssvm_run` returns `WAIT` `TURN`
+  while another is active **queues**: its `zbrt_run` returns `WAIT` `TURN`
   and runs nothing until the active one ends (DONE, ERROR or
-  `pssvm_call_end`); traversals then start in FIFO order of their first
-  `pssvm_run`. No host sees "busy" as an error. Ending a queued call drops
+  `zbrt_call_end`); traversals then start in FIFO order of their first
+  `zbrt_run`. No host sees "busy" as an error. Ending a queued call drops
   it from the queue.
 - **Function calls run alongside.** Any number of exported function calls
   may be live with the traversal, or with none. A function call never
@@ -591,8 +590,8 @@ implements it; the C engine refuses what it does not, below.)
   calling the handler, an exported function, which may make blocking
   imports while the traversal waits (pyvm `CallTable.start_function`,
   `HostCall.start_function`). There is no interrupt notification on pyvm:
-  `pssvm_notify` kind 1 (the old `PSSVM_N_IRQ`) is an error there. The C
-  engine still has `pssvm_set_irq` and kind 1 until it catches up.
+  `zbrt_notify` kind 1 (the old `ZBRT_N_IRQ`) is an error there. The C
+  engine still has `zbrt_set_irq` and kind 1 until it catches up.
 - **Calls interleave only at yields.** Calls are cooperative: what one call
   does between two of its yields is atomic with respect to the others. A
   call waiting on `EVENT` may be able to go on once another call has run (a
@@ -624,9 +623,9 @@ implements it; the C engine refuses what it does not, below.)
 - **A traversal cannot start from inside a function call.** PSS functions
   cannot traverse actions; a host that wants a recovery scenario after an
   interrupt starts it after the handler returns (it then queues as usual).
-- **The C engine** does not queue yet: `pssvm_call_start` of an action entry
+- **The C engine** does not queue yet: `zbrt_call_start` of an action entry
   while another action call is live (not DONE or ERROR) fails with
-  `PSSVM_E_STATE`, "cannot start traversal 'B': traversal 'A' is still
+  `ZBRT_E_STATE`, "cannot start traversal 'B': traversal 'A' is still
   active, and the C engine does not queue a second traversal yet". Function
   calls alongside a traversal run as before.
 
@@ -642,9 +641,13 @@ A host names what it calls by **handle**, not by path. Handles are
   component `type` with its constructor arguments and returns the root's
   handle. It is LRM 20.1.2's construct-then-initialize in one call:
   initial values, `init_down`, `init_up`, the constructor. One root per
-  engine: a second `new` while one is live is `PSSVM_E_STATE`. `type` is
-  the image's own root (ROOT row 0); another root candidate is an image of
-  its own (ROOTIMG), which the host loads. bc's root takes no constructor
+  engine: a second `new` while one is live is `ZBRT_E_STATE`. `type` is
+  any root candidate (ROOT): another candidate than the one running is an
+  image of its own (ROOTIMG), which the engine switches to (opened and
+  checked; a new handle table, handles from 1; the host's links stay; the
+  catalog still lists every candidate), only while no tree or call is live,
+  else `ZBRT_E_STATE` "cannot make T the root: the tree of R is in use
+  (release it first)". bc's root takes no constructor
   arguments yet (`len` 0).
 - **`pssvm_new(e, action, parent, NULL, 0, 0)`** under a component makes an
   **action object**: the object a traversal of `action` runs on (its
@@ -654,22 +657,22 @@ A host names what it calls by **handle**, not by path. Handles are
   step 8's `comp=`).
 - **`pssvm_sub(e, parent, path)`** gives the handle of the instance at
   `path` under component `parent` (`ch[0]`). Inside, an instance is
-  `(tree, base)`; the handle replaces `pssvm_call_start`'s `comp_path`.
+  `(tree, base)`; the handle replaces `zbrt_call_start`'s `comp_path`.
 - **`pssvm_call(e, obj, method, args, len, seed)`** is a call keyed by
   object: on an action object, a traversal of it (`method` NULL, "" or its
   action; `args` an exported action's parameters, which pin its fields);
   on a component, its function `method`; `$run_end` on the root runs the
   tree's `exec run_end` blocks. The first traversal after `new` runs the
   tree's `exec run_start` blocks first. The call runs at its first
-  `pssvm_run` or `pssvm_step`, as any.
+  `zbrt_run` or `pssvm_step`, as any.
 - **`pssvm_release(e, obj)`** frees a handle explicitly (no reference
   counts). Releasing the root frees every handle under it and the tree;
-  it is refused (`PSSVM_E_STATE`) while any call is live, as releasing an
+  it is refused (`ZBRT_E_STATE`) while any call is live, as releasing an
   action object is while a call runs on it. A released handle is refused
   wherever it is used, naming what it was: `handle 2 (component sub: S)
   was released`. After the root's release, `new` builds a new tree.
 
-`pssvm_construct`/`pssvm_fresh`/`pssvm_call_start` stay for hosts that
+`zbrt_construct`/`zbrt_fresh`/`zbrt_call_start` stay for hosts that
 name by path; pyvm's sync API (`Session`) keeps them.
 
 ## Construction
@@ -703,8 +706,8 @@ over the request loop: a host that serves requests by hand still works.
   loops (`pssvm_step`; pyvm's `run_sync`/`run_calls` too) hand it to the
   handler as they take it. The handler answers at once, or keeps the
   request as a token and completes it later from the host's own timing
-  (`pssvm_complete`; pyvm returns `DEFER`), which is also how a handler
-  waits on hardware. Requests with no handler wait for `pssvm_take`.
+  (`zbrt_complete`; pyvm returns `DEFER`), which is also how a handler
+  waits on hardware. Requests with no handler wait for `zbrt_take`.
 - **`pssvm_link_check(e)`** fails, before time 0, naming each API and its
   imports that a coroutine reachable from an entry, the image's entry,
   construction or the run hooks calls with no handler for every context:
@@ -729,7 +732,7 @@ failures, in two severities:
 - **A fatal releases everything blocked.** Every other call, started
   (parked on a request, an event, a timer) or queued for its turn, ends in
   ERROR with the fatal's message, so no host task waits for ever. A
-  released call raises no event of its own, and `pssvm_run` on it gives
+  released call raises no event of its own, and `zbrt_run` on it gives
   its ERROR again.
 - **Listeners are functions, called synchronously** at the failure, before
   any call it releases returns, so a listener cannot wait. The event
@@ -744,7 +747,7 @@ failures, in two severities:
   the default: one that only records lets the host decide, and one that
   raises (`uvm_fatal`) ends the run there.
 - Host-ABI misuse (completing an unknown request, using a released
-  handle) stays a return code (`PSSVM_E_STATE`) to its caller, not an
+  handle) stays a return code (`ZBRT_E_STATE`) to its caller, not an
   event: the caller already has it, and the engine is unharmed.
 
 pyvm: `CallTable.add_listener(l)` (`l.on_error(ev)`, `l.on_fatal(ev)`;
@@ -755,11 +758,11 @@ pyvm: `CallTable.add_listener(l)` (`l.on_error(ev)`, `l.on_fatal(ev)`;
 ## Driving every call: step and pending
 
 For a host with no coroutines (C) or a foreign scheduler (cocotb),
-`pssvm_step(e, budget)` runs every call that can run, one `pssvm_run`
+`pssvm_step(e, budget)` runs every call that can run, one `zbrt_run`
 slice each, in the order the calls were made, round after round, until
 none can run or `budget` slices have run (0: no limit); a call's own
-`pssvm_run` is the same for one call. New requests a linked handler serves
-are handed to it then; the rest wait for `pssvm_take`. It returns the
+`zbrt_run` is the same for one call. New requests a linked handler serves
+are handed to it then; the rest wait for `zbrt_take`. It returns the
 slices run. A call queued for the traversal slot does not run before its
 turn.
 
@@ -779,16 +782,16 @@ pyvm: `CallTable.step(budget=0)`, `pending()` (a `Pending`: `ready`,
 A call is its own completion object. `pssvm_done(h)` is 1 once it ended in
 DONE or ERROR, `pssvm_status(h)` which; `pssvm_on_done(h, fn, ud)`
 registers a callback the engine calls once, at that end, on the host
-thread that saw it, before that `pssvm_run`/`pssvm_step` returns (at once
+thread that saw it, before that `zbrt_run`/`pssvm_step` returns (at once
 if the call is over). Polling suits a firmware loop, the callback an
 event-driven host (§3.5):
 
 ```c
-pssvm_call_t *c = pssvm_call(e, act, NULL, args, len, seed);
+zbrt_call_t *c = pssvm_call(e, act, NULL, args, len, seed);
 pssvm_on_done(c, my_done, ud);            /* optional */
 while (!pssvm_done(c)) pssvm_step(e, 0);  /* or the host's own loop */
-if (pssvm_status(c) != PSSVM_DONE) fprintf(stderr, "%s\n", pssvm_error(e, c));
-pssvm_call_end(c);
+if (pssvm_status(c) != ZBRT_DONE) fprintf(stderr, "%s\n", zbrt_error(e, c));
+zbrt_call_end(c);
 ```
 
 pyvm: `HostCall.status` (None until over), `HostCall.on_done(fn)` (`fn(call,
@@ -798,33 +801,33 @@ request)`), `HostCall.id`.
 pssvm-plan: the C engine is on hold): no handles, links, listeners,
 `step`/`pending` or completion callbacks. What it would run wrongly it
 refuses: its DPI staging (`g_seed`, the argument stage, the message
-queue) is process-global, so `pssvm_dpi_load` refuses a second engine in
+queue) is process-global, so `zbrt_dpi_load` refuses a second engine in
 one simulation.
 
 ## Notify
 
-`pssvm_notify(e, kind, id, value)` tells the engine about a host event. It may be
+`zbrt_notify(e, kind, id, value)` tells the engine about a host event. It may be
 called at any time between engine calls, from any SV thread; it takes effect
-at the next `pssvm_run` of any call (an interrupt is taken between
+at the next `zbrt_run` of any call (an interrupt is taken between
 instructions).
 
 | `kind` | Meaning | pyvm today |
 |---|---|---|
-| `PSSVM_N_IRQ` (1) | C engine only, until it catches up: interrupt `id` raised; starts the image's interrupt handler as a thread of its own in the root component. pyvm has no such kind: an interrupt is a call of the handler ([Concurrent calls](#concurrent-calls)), and kind 1 is an error | pssc `Ctx.raise_irq(irq)` starts the handler as a function call |
-| `PSSVM_N_CHAN` (2) | put `value` on the host-fed channel `id` (its `EVENT` row; `pssvm_event_id`), masked to the channel's width | `HostCall.notify(2, id, value)` (a try_put on the channel) |
+| `ZBRT_N_IRQ` (1) | C engine only, until it catches up: interrupt `id` raised; starts the image's interrupt handler as a thread of its own in the root component. pyvm has no such kind: an interrupt is a call of the handler ([Concurrent calls](#concurrent-calls)), and kind 1 is an error | pssc `Ctx.raise_irq(irq)` starts the handler as a function call |
+| `ZBRT_N_CHAN` (2) | put `value` on the host-fed channel `id` (its `EVENT` row; `zbrt_event_id`), masked to the channel's width | `HostCall.notify(2, id, value)` (a try_put on the channel) |
 
 On the C engine the interrupt handler is a function entry the host names
-once with `pssvm_set_irq(e, entry)`. The C engine queues notifications (at most
-`PSSVM_NOTES_MAX`, 64; more is `PSSVM_E_STATE`) and the first `pssvm_run` of
+once with `zbrt_set_irq(e, entry)`. The C engine queues notifications (at most
+`ZBRT_NOTES_MAX`, 64; more is `ZBRT_E_STATE`) and the first `zbrt_run` of
 any call takes them all: an IRQ starts one handler thread in that call. A kind
-with no handler (an IRQ before `pssvm_set_irq`) ends that call in `ERROR`
+with no handler (an IRQ before `zbrt_set_irq`) ends that call in `ERROR`
 ("notify kind K has no handler"), as pyvm's `VMError` does. A `CHAN` id with
-no `EVENT` row is refused at `pssvm_notify` (`PSSVM_E_ARGS`); a put on a full
+no `EVENT` row is refused at `zbrt_notify` (`ZBRT_E_ARGS`); a put on a full
 channel ends the call that takes it in `ERROR` ("host put on full channel
 <path>"). A channel put goes to one call: a shim serving several calls gives
 it to one of them (and queues it while no call exists).
 
-Each call waiting on `EVENT` sees the notification on its next `pssvm_run`;
+Each call waiting on `EVENT` sees the notification on its next `zbrt_run`;
 one that is still not runnable returns `WAIT EVENT` again.
 
 Each notification taken raises a `notify` event (when the events sink watches
@@ -862,8 +865,8 @@ pyvm's shim (`Engine.report`) has it; the C engine does not yet (its SV
 
 ## Reload
 
-`pssvm_reload(e, img, len, flags)` loads the image as generation N+1 in place
-of N. It is refused (`PSSVM_E_API`) when `IDENT.api_hash` differs from N's: a
+`zbrt_reload(e, img, len, flags)` loads the image as generation N+1 in place
+of N. It is refused (`ZBRT_E_API`) when `IDENT.api_hash` differs from N's: a
 signature changed, and the SV facade would no longer match. Details:
 [generations.md](generations.md). (Applying it at a later quiescent boundary
 while calls finish in N is not implemented: call it with no call live.)
@@ -871,55 +874,60 @@ while calls finish in N is not implemented: call it with no call live.)
 Until the C engine does this alone (P4.9, a simulator without Python), a
 Python host reloads it (P4.6a, rt-eng `zuspec.rt.eng.generations.reload_engine`):
 the checks and migration of `interp/generations.py` on the models, a new engine
-for N+1 constructed with `pssvm_construct` (a construct-yield refuses, reason
-`bus`), and N's state copied in with `pssvm_comp_write(e, buf, n)`.
+for N+1 constructed with `zbrt_construct` (a construct-yield refuses, reason
+`bus`), and N's state copied in with `zbrt_comp_write(e, buf, n)`.
 
-The C engine's own `pssvm_reload` (P4.9e1, rt-eng `pssvm.h`) applies at once,
-in place (the host keeps its `pssvm_t`; call it with no call live), with flag
-`PSSVM_R_STRICT` only. It refuses with `PSSVM_E_API`, the error message starting
+The C engine's own `zbrt_reload` (P4.9e1, rt-eng `zbrt.h`) applies at once,
+in place (the host keeps its `zbrt_t`; call it with no call live), with flag
+`ZBRT_R_STRICT` only. It refuses with `ZBRT_E_API`, the error message starting
 with the reason (`api`, `structure`, `bus`, `construct`). So far it keeps state
 only when the component tree's layout is unchanged; any layout change is
 refused as `structure`. Migration by instance path comes in P4.9e2.
-`pssvm_generation(e)` counts from 1.
+`zbrt_generation(e)` counts from 1.
 
 ## Other calls
 
-`pssvm.h` also has calls a host needs only for one feature:
+`zbrt.h` also has calls a host needs only for one feature:
 
 | Call | What |
 |---|---|
-| `pssvm_meta(e, name)` | the text of the image's host metadata document `name` (`META` section; pssc writes them in debug images), or NULL; valid while `e` is |
-| `pssvm_bind(e, coro, on)` | from the next call on, each `CALL` of coroutine `coro` is a request of a user API with `bound = 1`, `fn` the coroutine and `args` its arguments, which the host answers with the function's result in place of its body; `PSSVM_E_ARGS`: no such coroutine |
-| `pssvm_set_events(e, sink)` | raise debug events ([trace-schema.md](trace-schema.md), rt-eng `zbc_events.h`) into `sink` in every later call; which events per coroutine is the sink's watch mask |
-| `pssvm_set_host(e, host)` | interim: the `zbc_host_t` whose message callback, verbosity and import log every call uses (its `mem_access` and `import_returns` are not: imports and memory yield); kept only to set the verbosity |
-| `pssvm_call_status(h, &halted_op, &now)` | the engine-side `ZBC_*` status and halting opcode of a call that ended in `ERROR`, and its end time in ticks (tests compare it with `zbc_run`) |
-| `pssvm_image(e)` | the loaded image's parsed sections (`zbc_image_t`) |
-| `pssvm_stub_*` | the C debug stub over these calls ([debug-stub.md](debug-stub.md); rt-eng `pssvm_stub.c`) |
+| `zbrt_meta(e, name)` | the text of the image's host metadata document `name` (`META` section; pssc writes them in debug images), or NULL; valid while `e` is |
+| `zbrt_bind(e, coro, on)` | from the next call on, each `CALL` of coroutine `coro` is a request of a user API with `bound = 1`, `fn` the coroutine and `args` its arguments, which the host answers with the function's result in place of its body; `ZBRT_E_ARGS`: no such coroutine |
+| `zbrt_set_events(e, sink)` | raise debug events ([trace-schema.md](trace-schema.md), rt-eng `zbc_events.h`) into `sink` in every later call; which events per coroutine is the sink's watch mask |
+| `zbrt_set_host(e, host)` | interim: the `zbc_host_t` whose message callback, verbosity and import log every call uses (its `mem_access` and `import_returns` are not: imports and memory yield); kept only to set the verbosity |
+| `zbrt_call_status(h, &halted_op, &now)` | the engine-side `ZBC_*` status and halting opcode of a call that ended in `ERROR`, and its end time in ticks (tests compare it with `zbc_run`) |
+| `zbrt_image(e)` | the loaded image's parsed sections (`zbc_image_t`) |
+| `pssvm_stub_*` | the C debug stub over these calls ([debug-stub.md](debug-stub.md); rt-eng `zbrt_stub.c`) |
 
 ## Return codes
 
-`0` ok; `PSSVM_E_STATE` (-2) call made in the wrong state; `PSSVM_E_ARGS` (-3)
-bad entry, path or argument size; `PSSVM_E_API` (-4) reload refused;
-`PSSVM_E_IMAGE` (-5) bad image. Every failure sets `pssvm_error`.
+`0` ok; `ZBRT_E_STATE` (-2) call made in the wrong state; `ZBRT_E_ARGS` (-3)
+bad entry, path or argument size; `ZBRT_E_API` (-4) reload refused;
+`ZBRT_E_IMAGE` (-5) bad image. Every failure sets `zbrt_error`.
 
 ## How pyvm maps onto it (P3.1b)
 
-| Host ABI | pyvm today (synchronous) |
-|---|---|
-| `REQS`, API `mem` | `ops_orch._builtin` → `vm.memory.read/write` (`_MEM_READ`/`_MEM_WRITE`) |
-| `REQS`, a user API | `ops_orch._op_import` → `vm.import_provider.call(fn_id, args)` |
-| `WAIT TIME` | `VM._drain` → `sched.next_timed()` (virtual `now`) |
-| `WAIT EVENT` | `VM._drain` → `VMError("deadlock: ...")` |
-| `WAIT TURN` | a queued traversal's `HostCall.run` (`CallTable`) |
-| `STOP` | the stub blocks the VM thread in `VM._run_frame_ev` (debug-stub.md) |
-| `DONE` | `_drain` returns (`sched.has_work()` false) |
-| `pssvm_construct` | `VM.construct_components` |
-| `pssvm_call_start` | `VM.root_frame(coro, seed, obj)` |
-| `pssvm_new` / `sub` / `release` / `call` / `obj_field` | `CallTable.new` / `sub` / `release` / `call` / `field` (`interp/handles.py`) |
-| `pssvm_link` / `link_check` | `CallTable.link` / `link_check` |
-| `pssvm_add_listener` | `CallTable.add_listener` |
-| `pssvm_step` / `pending` | `CallTable.step` / `pending` |
-| `pssvm_done` / `status` / `on_done` | `HostCall.over` / `status` / `on_done` |
+The C column (catch-up Phase A, 2026-12) names what serves each row in
+zuspec-rt-eng; the SV C variant reaches the same calls through `zbrt_dpi.c`
+(`zbrt_dpi_<method>`). Every `zsp_rt_bc_pkg` method has a C variant except
+`string_ret` and `trace` (pyvm only).
+
+| Host ABI | pyvm today (synchronous) | C engine (`zbrt.h`, `zbrt_host.c`) |
+|---|---|---|
+| `REQS`, API `mem` | `ops_orch._builtin` → `vm.memory.read/write` (`_MEM_READ`/`_MEM_WRITE`) | `zbrt_take` / `zbrt_complete` (or the handler `zbrt_link`ed for `mem`) |
+| `REQS`, a user API | `ops_orch._op_import` → `vm.import_provider.call(fn_id, args)` | `zbrt_take` / `zbrt_complete`; `zbrt_set_host_apis` names the APIs the host serves |
+| `WAIT TIME` | `VM._drain` → `sched.next_timed()` (virtual `now`) | `zbrt_request` `on`=TIME + `delay`; time from `zbrt_set_clock` |
+| `WAIT EVENT` | `VM._drain` → `VMError("deadlock: ...")` | `on`=EVENT; `zbrt_notify` readies it, `zbrt_deadlock` names a deadlock |
+| `WAIT TURN` | a queued traversal's `HostCall.run` (`CallTable`) | `on`=TURN: a traversal queued behind the active one on its tree |
+| `STOP` | the stub blocks the VM thread in `VM._run_frame_ev` (debug-stub.md) | `zbrt_stub.c` (`zbrt_dbg_*`); the DPI serves STOP itself |
+| `DONE` | `_drain` returns (`sched.has_work()` false) | `zbrt_run` returns DONE (`zbrt_done`) |
+| `zbrt_construct` | `VM.construct_components` | `zbrt_construct` |
+| `zbrt_call_start` | `VM.root_frame(coro, seed, obj)` | `zbrt_call_start` / `zbrt_call_start_obj` |
+| `pssvm_new` / `sub` / `release` / `call` / `obj_field` | `CallTable.new` / `sub` / `release` / `call` / `field` (`interp/handles.py`) | `zbrt_new_obj` / `zbrt_sub` / `zbrt_release_obj` / `zbrt_call_obj` / `zbrt_obj_field` |
+| `pssvm_link` / `link_check` | `CallTable.link` / `link_check` | `zbrt_link` / `zbrt_missing_links` |
+| `pssvm_add_listener` | `CallTable.add_listener` | `zbrt_add_listener` / `zbrt_remove_listener` |
+| `pssvm_step` / `pending` | `CallTable.step` / `pending` | `zbrt_step` / `zbrt_pending` |
+| `pssvm_done` / `status` / `on_done` | `HostCall.over` / `status` / `on_done` | `zbrt_done` / `zbrt_call_status` / `zbrt_on_done` |
 
 In pyvm the seam is a Python object per call: `run()` returns the status
 (`REQS` and the others above), `take() -> Optional[Request]` gives each new
@@ -952,23 +960,32 @@ pssc that drains the VM without a host.
 
 ## Python host for the C engine (P4.3d)
 
-zuspec-rt-eng implements this ABI in C (`pssvm.h`) and drives it from Python
+zuspec-rt-eng implements this ABI in C (`zbrt.h`) and drives it from Python
 with `zuspec.rt.eng.host`, in the same shape as pyvm's `HostCall`:
 
 | pyvm (`interp/host.py`) | C engine (`zuspec.rt.eng.host`) |
 |---|---|
-| `VM(model, ...)` + `vm.root_frame(...)` | `Engine(lib, model.to_bytes())` (`pssvm_load`) + `.call(entry, args, seed=...)` |
-| `HostCall.run/take/complete(req_id)/fail(req_id)/result/end` | `NativeCall.run/take/complete(req_id)/fail(req_id)/result/end` (`pssvm_take`, `pssvm_complete(h, req_id, data, len)`) |
+| `VM(model, ...)` + `vm.root_frame(...)` | `Engine(lib, model.to_bytes())` (`zbrt_load`) + `.call(entry, args, seed=...)` |
+| `HostCall.run/take/complete(req_id)/fail(req_id)/result/end` | `NativeCall.run/take/complete(req_id)/fail(req_id)/result/end` (`zbrt_take`, `zbrt_complete(h, req_id, data, len)`) |
 | `run_sync(call)` | `run_sync(call, memory, import_provider)` |
-| `vm.cobj` | `Engine.comp_slots()` (`pssvm_comp_read`, interim until P4.4) |
+| `vm.cobj` | `Engine.comp_slots()` (`zbrt_comp_read`, interim until P4.4) |
 
-The C engine keeps at most one request outstanding (so `pssvm_take` gives
-at most one per REQS) and keeps `pssvm_request(h)` for what a run status
-alone does not say: `on` and `delay` after `WAIT` (`on` = REQS while a taken
-request is unanswered) and `src_ref` after `STOP`. `NativeCall.run` takes
-every new request at once and queues it for `take`.
+A C call keeps several requests open at once (up to 32; each answer goes
+to the frame that asked), so a parallel branch blocked in an import does
+not hold up its sibling, as on pyvm. `zbrt_take` gives each new request;
+`zbrt_request(h)` says what a run status alone does not: `on` and `delay`
+after `WAIT` (`on` = REQS while every request is taken and unanswered) and
+`src_ref` after `STOP`. `NativeCall.run` takes every new request at once and
+queues it for `take`.
 
-SV sees both engines the same way (`pssvm_dpi.c` for C, the pyvm shim for
+Since the catch-up's Phase A (2026-12) the C engine serves every surface
+above as pyvm does: catalog and hash queries, object trees, field pins,
+concurrent and queued calls, linked handlers, listeners, step/pending, run
+start/end blocks, a second root candidate, address claims (transparent and
+contiguous) and bench reports that name the failing action. Still refused
+at load on C: claims carried in buffers and heap operations.
+
+SV sees both engines the same way (`zbrt_dpi.c` for C, the pyvm shim for
 Python): `run(h)` gives -1 ERROR, 0 DONE, 1 REQS, 3 WAIT or 4 STOP (pyvm
 only; the C DPI serves STOP itself); `take(h)` gives the next taken
 request's `req_id`, -1 when none is left; `req_int/req_u64/req_str/
@@ -997,7 +1014,7 @@ still records the dependency.
 
 ## Versioning
 
-`pssvm_abi_version()` returns 2 (version 2 replaced the one-request-per-call
+`zbrt_abi_version()` returns 2 (version 2 replaced the one-request-per-call
 model of version 1, with no version-1 mode). A new status, request field or notify kind
 adds a minor feature the host checks for; a change to an existing call's
 meaning raises the version. `zsp_rt_bc_pkg` refuses an engine of any other
@@ -1005,42 +1022,42 @@ version.
 
 ## Debug stops in the C engine (P4.5a)
 
-`pssvm_dbg_enable(e, on)` turns on a check before every instruction of later
-calls (off: none, at no cost). `pssvm_dbg_set_breaks(e, id_coro_pc, n, verified)`
+`zbrt_dbg_enable(e, on)` turns on a check before every instruction of later
+calls (off: none, at no cost). `zbrt_dbg_set_breaks(e, id_coro_pc, n, verified)`
 replaces the breakpoints with (id, coro, pc) triples, pc in the coroutine;
-`verified[i]` says whether triple i names an instruction. `pssvm_dbg_pause(e)`
-stops the next instruction of any thread. A step (`pssvm_dbg_resume(h, kind)`,
+`verified[i]` says whether triple i names an instruction. `zbrt_dbg_pause(e)`
+stops the next instruction of any thread. A step (`zbrt_dbg_resume(h, kind)`,
 kind 1 statement, 2 into, 3 out) stops the stopped thread at its next
 statement start (LINE table) at the same depth or above, any depth, or above;
 when that thread ends, any thread's next statement. A stop blocks its thread
-before the instruction and the run returns `PSSVM_STOP` with no thread
+before the instruction and the run returns `ZBRT_STOP` with no thread
 running (all-stop); a resumed thread does not stop again at that pc, nor does
 a thread re-entering where it already passed the check (a completed request, a
-wait). `pssvm_dbg_stop(h)` (`pssvm_stop_t`, zbc_interp.h `zbc_dbg_stop_t`)
+wait). `zbrt_dbg_stop(h)` (`zbrt_stop_t`, zbc_interp.h `zbc_dbg_stop_t`)
 says where: reason (1 pause, 2 step, 3 breakpoint, 4 watch, 5 error), thread and frame ids
 (a thread's id is its bottom frame's), coro, pc, src_ref, depth, hit ids.
 Python: rt-eng host.py `Engine.dbg_*`, `NativeCall.dbg_stop`/`dbg_resume`.
 
-While stopped, the host can inspect the run (P4.5b): `pssvm_dbg_threads(h, ids,
-cap)` gives the live threads' ids, ascending; `pssvm_dbg_frames(h, thread, out,
-cap)` a thread's frames innermost first; `pssvm_dbg_frame(h, frame, out)` one
-frame. A frame (`pssvm_frame_t`, zbc_interp.h `zbc_dbg_frame_t`) has its id,
+While stopped, the host can inspect the run (P4.5b): `zbrt_dbg_threads(h, ids,
+cap)` gives the live threads' ids, ascending; `zbrt_dbg_frames(h, thread, out,
+cap)` a thread's frames innermost first; `zbrt_dbg_frame(h, frame, out)` one
+frame. A frame (`zbrt_frame_t`, zbc_interp.h `zbc_dbg_frame_t`) has its id,
 thread id, coro, pc (a caller's is past its CALL), depth on the thread, CALL
 depth, its thread's state (0 running = the stopped one, 1 ready, 2 waiting),
 object base, and pointers to its registers (64), locals (32) and call
 arguments (16), valid until the run goes on. The counts are full counts (up
 to `cap` filled) and 0 when the call is not stopped. Names (the LOCALS
 table, component paths) are the image's, read host-side; component fields
-are `pssvm_comp_read`; memory is the host's, so a back-door read is too.
+are `zbrt_comp_read`; memory is the host's, so a back-door read is too.
 Python: `NativeCall.dbg_threads`/`dbg_frames`/`dbg_read_frame`.
 
-Access watches and error stops (P4.5b2): `pssvm_dbg_set_watches(e, w, n)`
-replaces the watches (`pssvm_watch_t`: id, rw mask 1 read / 2 write, addr,
+Access watches and error stops (P4.5b2): `zbrt_dbg_set_watches(e, w, n)`
+replaces the watches (`zbrt_watch_t`: id, rw mask 1 read / 2 write, addr,
 size > 0, and an optional value compared under mask). A `mem` request that
 overlaps a watch, once done (a read has its value), stops the run before the
 next instruction: reason 4 (watch), the hit ids, the access's src_ref, and
 the access in the stop record (is_write, size in bytes, addr, data).
-`pssvm_dbg_set_stop_on(e, PSSVM_STOP_ON_ERROR)` (default off) makes the run's
+`zbrt_dbg_set_stop_on(e, ZBRT_STOP_ON_ERROR)` (default off) makes the run's
 first error stop where it happened, reason 5 (error) with status, halted op
 and message, frames still live; any resume ends the call with that error.
 Python: `Engine.dbg_set_watches` (the stub's `set_access_watch` dicts),

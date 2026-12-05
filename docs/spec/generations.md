@@ -20,7 +20,7 @@ replacement).
 2. **Load** (P3.6a2). N+1 is loaded beside N; nothing binds to it yet.
 3. **Quiesce** (P3.6a2). The reload applies at the next reload point:
    - an **operation boundary** (default): no call live in N. Calls already
-     running finish on N; new `pssvm_call_start`s wait (flag `PSSVM_R_AT_CALL`:
+     running finish on N; new `zbrt_call_start`s wait (flag `PSSVM_R_AT_CALL`:
      apply before the next call start instead of waiting for all calls).
      `cancel` ends running calls instead (`--cancel` in pssc).
    - a **test boundary**: between two tests of a run.
@@ -80,8 +80,8 @@ Import signatures are not serialized: an image read back from bytes carries
 only the hash. When the hashes differ but the entries match and one side has
 no imports, the refusal names `import:*`.
 
-pyvm raises `ReloadRefused` (`code` = `PSSVM_E_API` = -4, `reason`,
-`changes`); its `to_json()` is the JSON `pssvm_error` returns:
+pyvm raises `ReloadRefused` (`code` = `ZBRT_E_API` = -4, `reason`,
+`changes`); its `to_json()` is the JSON `zbrt_error` returns:
 
 ```json
 {"code": -4, "reason": "api",

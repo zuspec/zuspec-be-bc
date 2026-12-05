@@ -330,7 +330,7 @@ class Engine:
         instance at ``comp_path`` ("" = the root) with the pushed args.
         An action entry (``pss_top::A``), or "" for the image's own entry,
         runs as a root action: on its own object, in the session's tree, as
-        the C engine's ``pssvm_call_start`` does; the pushed args are an
+        the C engine's ``zbrt_call_start`` does; the pushed args are an
         exported action's parameters. A simulation is one PSS run: the
         tree's ``exec run_start`` blocks run before its first action, and
         entry ``$run_end`` runs its ``exec run_end`` blocks (once; a no-op
@@ -717,7 +717,7 @@ class Engine:
 
     def obj_field(self, h: int, name: str) -> int:
         """Field ``name`` of call ``h``'s action object after DONE, before
-        ``call_end`` (F5.6; the C engine's ``pssvm_call_field``); 0 and the
+        ``call_end`` (F5.6; the C engine's ``zbrt_call_field``); 0 and the
         call's error set if it has none."""
         try:
             call = self.calls[h]
@@ -929,7 +929,8 @@ class Engine:
             return
         t = self._table()
         if t.calls or t.handles.root:
-            raise RuntimeError(f"cannot make {type_name} the root: the tree of "
+            from zuspec.be.bc.interp.host import HostStateError
+            raise HostStateError(f"cannot make {type_name} the root: the tree of "
                                f"{comps.types[0]} is in use (release it first)")
         seed = s.seed
         self.load_model(self._candidate(type_name), type_name,

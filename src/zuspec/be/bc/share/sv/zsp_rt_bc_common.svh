@@ -604,9 +604,18 @@
                 end join
               ZSP_RT_BC_WAIT_REQS: while (n_done[h] == seen) @(completed);
               // EVENT, and TURN: a notify, another call's end or progress
+              // (or, with requests out, a completion: the C engine waits on
+              // an event while another branch's request is served)
               default: begin
                 n_waiting++;
-                @(notified);
+                if (n_out[h] == 0) @(notified);
+                else fork begin
+                  fork
+                    @(notified);
+                    while (n_done[h] == seen) @(completed);
+                  join_any
+                  disable fork;
+                end join
                 n_waiting--;
               end
             endcase

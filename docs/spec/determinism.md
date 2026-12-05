@@ -71,7 +71,7 @@ fork_seed(parent_origin, keyed_index(key, n))
   the parent was created, not at the fork point.
 - So adding an unrelated traversal before, between or in parallel with others
   leaves their seeds unchanged.
-- The C engine reads the keys from the image's SEEDKEY section; `pssvm_load`
+- The C engine reads the keys from the image's SEEDKEY section; `zbrt_load`
   takes `seed_mode=keyed|stream`, defaulting to keyed when the image has
   SEEDKEY (an explicit `keyed` without it is a load error); a raw
   `zbc_host_t` keys them unless `seed_stream` is 1. In simulation on the C

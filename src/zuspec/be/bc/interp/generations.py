@@ -17,8 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-#: return code of a refused reload (``pssvm_reload``)
-PSSVM_E_API = -4
+#: return code of a refused reload (``zbrt_reload``)
+ZBRT_E_API = -4
 
 #: the symbol a refusal names when the API hashes differ but neither image
 #: carries the import signatures (a read-back image keeps only the hash)
@@ -38,9 +38,9 @@ class ApiChange:
 
 
 class ReloadRefused(RuntimeError):
-    """A reload that cannot apply (``PSSVM_E_API``). :attr:`changes` lists
+    """A reload that cannot apply (``ZBRT_E_API``). :attr:`changes` lists
     what differs; :attr:`reason` is one word for the event and the CLI."""
-    code = PSSVM_E_API
+    code = ZBRT_E_API
 
     def __init__(self, reason: str, message: str, changes: Optional[List[ApiChange]] = None):
         super().__init__(message)
@@ -307,7 +307,7 @@ def native_inst_lines(model) -> List[str]:
     """``model``'s instances as the C engine's ``pssc.native`` META reads
     them, in the tree's order: ``inst <path> <type> <base> <end> <sig>``
     (tab-separated; ``sig`` a CRC-32 of the field names, hex), so that
-    ``pssvm_reload`` can migrate by path with :func:`migrate`'s rules."""
+    ``zbrt_reload`` can migrate by path with :func:`migrate`'s rules."""
     import zlib
     return [f"inst\t{path}\t{typ}\t{s0}\t{s1}\t"
             f"{zlib.crc32(','.join(names).encode()):08x}"

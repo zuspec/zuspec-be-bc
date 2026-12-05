@@ -45,7 +45,7 @@ constraints are compiled apart. dv-solve drops a soft only on a conflict.
 ## Seeds
 
 The run seed is the root. By default seeds are *keyed* (`RunOpts.seed_mode =
-"keyed"`; C `pssvm_load` option `seed_mode`, keyed when the image has a
+"keyed"`; C `zbrt_load` option `seed_mode`, keyed when the image has a
 SEEDKEY section): each traversal's seed is forked from its parent's origin
 and a key from the child's name and position, so adding an unrelated action
 leaves the other actions' values unchanged. `seed_mode=stream` (DPI:

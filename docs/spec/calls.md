@@ -65,9 +65,10 @@ a run-time error in both engines: `VMError` in the oracle, and
 
 **Seeds.** A `CALL` forks no seed stream (`determinism.md` §2).
 
-**Native engine.** It implements all three. It refuses a `CALL` with
-`INSTR_F_AT` before anything runs (`ZBC_ERR_UNSUPPORTED_OP`, `halted_op`
-`CALL`). A `CALL` is nested on the
+**Native engine.** It implements all three. A `CALL` with
+`INSTR_F_AT` runs its callee in instance `imm`; one naming an instance the
+tree lacks is refused before anything runs (`ZBC_ERR_UNSUPPORTED_OP`,
+`halted_op` `CALL`). A `CALL` is nested on the
 caller's thread (`zsp_timebase_call`), as a blocking `INVOKE` is. An error in
 any frame, a nested callee's included, is the run's: the first one wins, and
 a frame resuming after it stops.

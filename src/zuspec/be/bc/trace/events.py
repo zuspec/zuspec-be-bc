@@ -45,7 +45,7 @@ Kinds and their bits:
 * ``notify``                  -- ``EV_NOTIFY``: raised by the host (the
   platform) through ``VM.host_event`` when a notification (an interrupt)
   reaches the model. pssc's ``Ctx.raise_irq`` gives ``{"irq", "delivered"}``;
-  a host-ABI notification (``HostCall.notify``, C ``pssvm_notify``) gives
+  a host-ABI notification (``HostCall.notify``, C ``zbrt_notify``) gives
   ``{"irq"|"chan": id, "value", "delivered"}`` (``{"kind", ...}`` for an
   unknown kind), raised as the next ``run`` takes it.
 * ``sanitizer``               -- ``EV_SANITIZER``: raised by the host's

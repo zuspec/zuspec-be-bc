@@ -112,7 +112,7 @@ global `CODE` pc and are provenance-family, like `LOCAL`.
   to the frame's instance (`0xFFFFFFFF`: none); `flags`
   (`ZBC_REG_F_DISCARD`: a read whose value the statement drops,
   `r.read_val();`). An `access` event's `reg_id` is the frame's instance plus
-  `inst`; the C engine puts it in `pssvm_req_t.reg_id`.
+  `inst`; the C engine puts it in `zbrt_req_t.reg_id`.
 - `CHAN` (kind 24), one `zbc_chanent` (24 bytes) per channel operation: `pc`
   of the `NOP` that ends it, its `src_ref`, `channel` and `op` (StrIds), and
   the registers holding the value and, for `try_*`, ok (`0xFFFFFFFF`: none).
@@ -129,7 +129,7 @@ global `CODE` pc and are provenance-family, like `LOCAL`.
 - `IMPORT` (kind 26; codegen and debug profiles), one `zbc_impent` (24 bytes)
   per user import (`ZbcModel.imports`), sorted by `fn_id`: the `fn_id` the
   code's `IMPORT` op calls; the import's PSS `name` and qualified name
-  `qname` (StrIds; the C engine puts the name in `pssvm_req_t.name`); `api`,
+  `qname` (StrIds; the C engine puts the name in `zbrt_req_t.name`); `api`,
   the id of the API row it belongs to (0xFFFFFFFF: none); `flags`
   (`ZBC_IMP_F_BLOCKING` 0x1: the call may consume host time;
   `ZBC_IMP_F_TARGET` 0x2 / `ZBC_IMP_F_SOLVE` 0x4: declared `import target` /
@@ -211,8 +211,8 @@ profiles) is one `zbc_rootent` (32 bytes) per candidate:
 Row 0 is the image's own root: its `COMP`, `ACT`, `ENTRY`, ... are this image's
 tables. Every other candidate's tables are a complete image of its own (same
 format version), nested in `ROOTIMG` (kind 38) at `(img_off, img_size)`, each
-8-aligned; a nested image's `ROOT` lists only itself. An engine that runs only the
-image's own root (the C engine today) ignores both sections. Code is not shared
+8-aligned; a nested image's `ROOT` lists only itself. Both engines switch to a
+nested image when the host creates that candidate's tree (host-abi.md `pssvm_new`). Code is not shared
 between candidates yet; doing so would change only the image's size.
 
 ### Register map (`REGMAP`)

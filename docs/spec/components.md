@@ -131,8 +131,11 @@ root action's entry and `$run_end` after it (`VM.root_frame`). In a simulation
 (one run, many action calls on a shared tree, `VM.root_frame(cobj=, hooks=)`)
 `$run_start` runs before the first action only, and `$run_end` when the host
 calls the reserved entry `$run_end` ([host-abi.md](host-abi.md)). Both are always
-written when the flag is set, even if one is empty. The native engine does not
-run them yet and refuses the flag with `ZBC_ERR_COMP_INIT` before anything runs.
+written when the flag is set, even if one is empty. The native engine runs them
+around a one-shot run's root action (`zbc_run`) and refuses the flag with
+`ZBC_ERR_COMP_INIT` when either coroutine is missing; its handle host (`zbrt`)
+runs `$run_start` before a tree's first traversal and `$run_end` on the reserved
+entry, as the VM's simulation does.
 
 A `YIELD` with `INSTR_F_SPIN` (a channel's blocking wait) runs as the
 oracle's: once every ready thread has come back to its SPIN yield with no

@@ -1,7 +1,7 @@
 """Generations (docs/spec/generations.md, P3.6a / T3.6)."""
 import pytest
 
-from zuspec.be.bc.interp.generations import (PSSVM_E_API, UNKNOWN_IMPORTS, ApiChange,
+from zuspec.be.bc.interp.generations import (ZBRT_E_API, UNKNOWN_IMPORTS, ApiChange,
                                              ReloadRefused, api_diff, check_api)
 from zuspec.be.bc.model import (CoroDescriptor, EntryPoint, Instr, Op, ZbcModel,
                                 api_hash_of)
@@ -47,7 +47,7 @@ def test_changed_signature_is_refused_with_the_list():
     with pytest.raises(ReloadRefused) as ei:
         check_api(old, new)
     e = ei.value
-    assert e.code == PSSVM_E_API and e.reason == "api"
+    assert e.code == ZBRT_E_API and e.reason == "api"
     assert [(c.symbol, c.what) for c in e.changes] == [("entry:dma_c::start", "changed")]
     assert e.changes[0].new["params"][1][0] == "len"
     assert "entry:dma_c::start (changed)" in str(e)

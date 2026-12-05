@@ -167,7 +167,7 @@ must not enter the host ABI.
 ## 8. Strings across imports
 
 - A string **argument** crosses as its slot value (host-abi.md "String
-  arguments"); the host resolves either form to text with `pssvm_string(e,
+  arguments"); the host resolves either form to text with `zbrt_string(e,
   v)` / `HostCall.string(v)`.
 - A string **result**: the host hands text and the engine makes a heap
   string (host-abi.md "String results").
