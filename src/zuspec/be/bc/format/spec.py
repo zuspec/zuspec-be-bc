@@ -534,8 +534,10 @@ RECORDS: List[Record] = [
             Field("init0", "u32"),
             Field("n_init", "u32"),
             Field("shape0", "u32", comment="u32 list: the shapes an arrangement reads (G7), 0 = none; its first word counts the streams partnered through them"),
+            Field("problems0", "u32", comment="u32 list: the static refusals of the entry (lowering's flow_problems), 0 = none; [count, then per problem kind, message, file (strings), line, pos]"),
+            Field("_pad", "u32"),
         ),
-        doc=("One activation (80 bytes; ACT section)."),
+        doc=("One activation (88 bytes; ACT section)."),
     ),
     Record(
         "zbc_actnode",

@@ -1638,6 +1638,21 @@ class ZbcModel:
                 lst.append(0)   # index 0 means "none"
             return ul(out)[0]
 
+        def problems(t):
+            # 0.2: the static refusals lowering found (FlowChecks, infer),
+            # raised at the entry's first solve (Activation.refuse_problems)
+            ps = getattr(t.tree, "flow_problems", None) or []
+            if not ps:
+                return 0
+            out = [len(ps)]
+            for p in ps:
+                loc = p.loc
+                out += [st(p.kind), st(p.message), st(getattr(loc, "file", None)),
+                        getattr(loc, "line", 0) or 0, getattr(loc, "pos", 0) or 0]
+            if not lst:
+                lst.append(0)   # index 0 means "none"
+            return ul(out)[0]
+
         for coro in sorted(acts):
             t = acts[coro]
             tree = t.tree
@@ -1779,6 +1794,7 @@ class ZbcModel:
                 r.init0, r.n_init = ul(p.init_slots)
                 add("pool", r)
             a.shape0 = shapes(t)
+            a.problems0 = problems(t)
             a.names0, a.n_names = ul([st(x) for x in t.names])
             a.init0, a.n_init = cnt["init"], len(t.init_values) + len(getattr(t, "uid_slots", ()))
             from .interp.activation import UID
@@ -1925,6 +1941,19 @@ class ZbcModel:
             return SC.ScStateWrite(ref=strings[w.ref], src=ul(w.src0, w.n_src),
                                    pools=pairs(w.pool0, w.n_pools))
 
+        def problems(i):
+            # 0.2: the writer's problems list
+            if not i:
+                return []
+            from zuspec.ir.core.base import Loc
+            from zuspec.ir.core.xf.pss_lower.flow_checks import FlowProblem
+            ps = []
+            for k in range(lst[i]):
+                kind, msg, f, line, pos = lst[i + 1 + 5 * k:i + 6 + 5 * k]
+                loc = Loc(file=ost(f), line=line, pos=pos) if f != N or line else None
+                ps.append(FlowProblem(strings[kind], strings[msg], loc=loc))
+            return ps
+
         def shapes(i, tree, ties=False):
             # G7: the shape section (see the writer); sets the tree's shape
             # tables and returns the consumers' cones' read sets
@@ -2045,6 +2074,7 @@ class ZbcModel:
                        for r in pools[a.pool0:a.pool0 + a.n_pools]],
                 lookahead=bool(a.flags & 1))
             cvs = shapes(a.shape0, tree, bool(a.flags & 2))
+            tree.flow_problems = problems(a.problems0)
             init = {}
             for r in inits[a.init0:a.init0 + a.n_init]:
                 v = r.value - (1 << 64) if r.value >> 63 else r.value
