@@ -11,20 +11,23 @@ authors = [
 dependencies = [
     # 0.2.0: the action and component trees, the slot layout, typed literals;
     # 0.3.0: StmtIfChain; 0.4.0: ScSolveArray, comp_tree.HANDLE,
-    # DataTypeBundle, StmtTargetCode, the flow and resource tables.
-    "zuspec-ir-core>=0.4.0",
+    # DataTypeBundle, StmtTargetCode, the flow and resource tables;
+    # 0.5.0: released with this one.
+    "zuspec-ir-core>=0.5.0",
     # Constraints lower through zuspec.solver.translate; 0.2.0: list arrays,
-    # ranked softs, part selects.
-    "zuspec-solver>=0.2.0",
+    # ranked softs, part selects; 0.2.1: x ** k with a constant exponent.
+    "zuspec-solver>=0.2.1",
     # Every solve: the translator builds a dv-solve blob, the interpreter
     # solves it. Imported lazily, but on every activation's path. 0.6.2:
-    # dv_solve.handle (SolveHandle, RANDOMIZE_OK), format 7+ blobs.
-    "dv-solve>=0.6.2",
+    # dv_solve.handle (SolveHandle, RANDOMIZE_OK), format 7+ blobs;
+    # 0.7.0: released with this one.
+    "dv-solve>=0.7.0",
     # format/emit_c.py reads rt-core's generated ABI; rt-eng is the native
     # engine that runs a .zbc. Hard dependencies (user ruling, 2026-10-15).
-    # 0.2.0 both: the image sections and the pssvm host.
-    "zuspec-rt-core>=0.2.0",
-    "zuspec-rt-eng>=0.2.0",
+    # 0.2.0 both: the image sections and the pssvm host; 0.3.0 both:
+    # the zbc_act shapes and the C engine.
+    "zuspec-rt-core>=0.3.0",
+    "zuspec-rt-eng>=0.3.0",
 ]
 
 [project.scripts]
