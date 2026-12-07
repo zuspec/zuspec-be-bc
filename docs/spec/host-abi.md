@@ -623,11 +623,9 @@ implements it; the C engine refuses what it does not, below.)
 - **A traversal cannot start from inside a function call.** PSS functions
   cannot traverse actions; a host that wants a recovery scenario after an
   interrupt starts it after the handler returns (it then queues as usual).
-- **The C engine** does not queue yet: `zbrt_call_start` of an action entry
-  while another action call is live (not DONE or ERROR) fails with
-  `ZBRT_E_STATE`, "cannot start traversal 'B': traversal 'A' is still
-  active, and the C engine does not queue a second traversal yet". Function
-  calls alongside a traversal run as before.
+- **The C engine** queues a second traversal as pyvm does (catch-up
+  Phase A, rt-eng 659a7b9); function calls alongside a traversal run as
+  before.
 
 ## Objects
 
@@ -797,12 +795,10 @@ zbrt_call_end(c);
 pyvm: `HostCall.status` (None until over), `HostCall.on_done(fn)` (`fn(call,
 request)`), `HostCall.id`.
 
-**The C engine** implements none of [Objects](#objects) to here yet (pssc
-pssvm-plan: the C engine is on hold): no handles, links, listeners,
-`step`/`pending` or completion callbacks. What it would run wrongly it
-refuses: its DPI staging (`g_seed`, the argument stage, the message
-queue) is process-global, so `zbrt_dpi_load` refuses a second engine in
-one simulation.
+**The C engine** implements these as pyvm does since the catch-up's Phase A
+(rt-eng 659a7b9): handles, links, listeners, `step`/`pending`, completion
+callbacks and more than one engine in a simulation (see [Python host for
+the C engine](#python-host-for-the-c-engine-p43d)).
 
 ## Notify
 
