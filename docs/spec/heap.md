@@ -185,4 +185,5 @@ must not enter the host ABI.
   heap ("heap ops (strings built at run time, list/map/set) are not
   supported by the C engine yet (M14)"). The simulator lane on the C engine
   lists heap cases as refused by design; the simulator proof of heap cases
-  runs on pyvm.
+  runs on pyvm. The c-engine parity work (2026-12) kept this refusal: no lab
+  needs heap values.

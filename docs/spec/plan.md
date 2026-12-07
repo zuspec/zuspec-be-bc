@@ -139,11 +139,17 @@ inferred is decided at compile time; which one runs is decided at run time.
   id it serves; it is in the trace's action-start detail, `bench_report`
   in-flight entries, the debugger's thread list and the attribution line.
   In the realised plan it is an ordinary occurrence.
-- **Images and the C engine.** rt-eng never turns an `INFER` constraint on
-  (`zbc_interp.c`); models that need inference run on pyvm until M14. An
-  image carries the shapes and their templates (scenario-shapes G7,
-  `zbc_act.shape0`), so pyvm infers from one as in memory; rt-eng refuses
-  at load an image whose shapes partner a stream.
+- **Images and the C engine.** An image carries the shapes and their
+  templates (scenario-shapes G7, `zbc_act.shape0`), so pyvm infers from one
+  as in memory. rt-eng infers too (c-engine parity, 2026-12; `zbc_interp.c`):
+  missing state-object writers (`act_infer_next`) and buffer producers,
+  chains included (`act_shape_next`, `act_shape_probe`), drawn as pyvm
+  draws them; none inside an `atomic` block (`act_atomic_infer`); a
+  resource-blocked candidate is filtered as pyvm's `_grantable` does
+  (`act_grantable`); `select` skips a branch whose input nothing can feed
+  (`act_select_unfed`). The trace's action-start carries `inferred_for`, and
+  an inference failure names the consumer and the actions tried. rt-eng
+  still refuses at load an image whose shapes partner a stream.
 
 
 ## The realised plan: `PlanLog` and `pss-plan` 1.0
