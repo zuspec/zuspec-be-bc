@@ -824,7 +824,9 @@ with no handler (an IRQ before `zbrt_set_irq`) ends that call in `ERROR`
 ("notify kind K has no handler"), as pyvm's `VMError` does. A `CHAN` id with
 no `EVENT` row is refused at `zbrt_notify` (`ZBRT_E_ARGS`); a put on a full
 channel ends the call that takes it in `ERROR` ("host put on full channel
-<path>"). A channel put goes to one call: a shim serving several calls gives
+<path>"). `zbrt_on_irq_done(e, fn, ud)` calls `fn` as an IRQ handler
+thread exits, so a host double (pssc `Ctx.raise_irq`, which returns the
+call) can wait for it as on pyvm. A channel put goes to one call: a shim serving several calls gives
 it to one of them (and queues it while no call exists).
 
 Each call waiting on `EVENT` sees the notification on its next `zbrt_run`;
@@ -860,8 +862,9 @@ shim `req_str(h, "stim_id")`, SV `zsp_rt_bc_req.stim_id`, and
 `zsp_rt_bc_platform_if.stim_id`, set before each request is served, so the
 memory and import tasks can stamp it on their transaction). The C engine gives "" (M14).
 `bench_failed()` counts those, and the SV runner fails a test when it grows.
-pyvm's shim (`Engine.report`) has it; the C engine does not yet (its SV
-`report` is the base class's no-op).
+pyvm's shim (`Engine.report`) has it; so does the C engine
+(`zbrt_dpi_report`, `zbrt_dpi_bench_failed` behind its SV `report` and
+`bench_failed`).
 
 ## Reload
 
@@ -982,8 +985,14 @@ Since the catch-up's Phase A (2026-12) the C engine serves every surface
 above as pyvm does: catalog and hash queries, object trees, field pins,
 concurrent and queued calls, linked handlers, listeners, step/pending, run
 start/end blocks, a second root candidate, address claims (transparent and
-contiguous) and bench reports that name the failing action. Still refused
-at load on C: claims carried in buffers and heap operations.
+contiguous) and bench reports that name the failing action. The parity
+work after it (2026-12) added messages (`zbrt_set_message`), interrupts
+from host doubles (`zbrt_on_irq_done`), `select` branch probing, parallel
+lock lookahead, unsat explanations in the error JSON, action inference,
+address claims carried in buffers and state objects, and per-run traces
+from SV (`zsp_rt_bc::trace`, `+pssvm.trace=DIR`). Still refused on C: heap
+operations, streams, `join_select`, resource pools over 64 and a choice
+among several buffer inputs.
 
 SV sees both engines the same way (`zbrt_dpi.c` for C, the pyvm shim for
 Python): `run(h)` gives -1 ERROR, 0 DONE, 1 REQS, 3 WAIT or 4 STOP (pyvm
