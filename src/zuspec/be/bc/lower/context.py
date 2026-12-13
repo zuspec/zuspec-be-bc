@@ -184,6 +184,9 @@ class CoroCtx:
     #: the source coroutine's attribute layout / action type, inherited by the
     #: PAR/SELECT branch sub-coroutines synthesized from it (they share its object)
     src_fields: list = dc.field(default_factory=list)
+    #: ... and its subtree layout and named-sub-activity paths (handle reads)
+    src_subtree: list = dc.field(default_factory=list)
+    src_paths: dict = dc.field(default_factory=dict)
     action_type: Optional[str] = None
     #: procedural-lowering state (see procedural.ProcState)
     proc: object = None
@@ -265,4 +268,8 @@ def branch_inherit(ctx: CoroCtx) -> dict:
     kw = {"action_type": ctx.action_type}
     if "fields" in getattr(SC.ScCoroutine, "__dataclass_fields__", {}):
         kw["fields"] = ctx.src_fields
+    if "subtree" in getattr(SC.ScCoroutine, "__dataclass_fields__", {}):
+        kw["subtree"] = ctx.src_subtree
+    if "paths" in getattr(SC.ScCoroutine, "__dataclass_fields__", {}):
+        kw["paths"] = ctx.src_paths
     return kw

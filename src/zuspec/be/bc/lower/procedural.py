@@ -240,7 +240,8 @@ def init_proc_state(ctx: CoroCtx, coro) -> None:
             st.by_slot[f.slot] = t
     _index_struct_fields(st, getattr(coro, "fields", []) or [])
     _index_handles(st, getattr(coro, "fields", []) or [],
-                   getattr(coro, "subtree", None) or [])
+                   getattr(coro, "subtree", None) or [],
+                   getattr(coro, "paths", None) or {})
     at = getattr(coro, "action_type", None)
     st.action_type = at
     _name_struct_fields(ctx, st, at)
@@ -307,14 +308,14 @@ def _index_struct_fields(st: ProcState, fields) -> None:
             [("field", slot) for _, slot, _ in leaves])
 
 
-def _index_handles(st: ProcState, own, subtree) -> None:
+def _index_handles(st: ProcState, own, subtree, paths=None) -> None:
     """A sub-action's attributes, through its handle (``self.b1.x``,
     ``self.bs[1].s.f``): the subtree layout names each of its slots by path,
     relative to this action's base (P1-D1). A handle is a place like a struct
     attribute, holding only the leaves bc can type (a sub-action's own handle
     slots hold nothing)."""
     own_names = {f.name for f in own}
-    groups: Dict[str, list] = {}
+    slots = []
     for f in sorted(subtree, key=lambda f: f.slot):
         if f.name in own_names:
             continue
@@ -322,10 +323,19 @@ def _index_handles(st: ProcState, own, subtree) -> None:
             t = from_datatype(f.datatype) if f.datatype is not None else U64
         except LoweringError:
             continue
-        path = f.name.split(".")
+        slots.append((f.name, f.slot, t))
+    # A handle in a named sub-activity is also reached by its path (11.8.3:
+    # ``L.p.x``, ``R[1].p.x``): the same slots as its node's key (P3.1).
+    names = {n for n, _, _ in slots}
+    for path, key in sorted((paths or {}).items()):
+        slots += [(path + n[len(key):], slot, t) for n, slot, t in list(slots)
+                  if n.startswith(key + ".") and path + n[len(key):] not in names]
+    groups: Dict[str, list] = {}
+    for name, slot, t in slots:
+        path = name.split(".")
         for k in range(1, len(path)):
             groups.setdefault(".".join(path[:k]), []).append(
-                (tuple(path[k:]), f.slot, t))
+                (tuple(path[k:]), slot, t))
     for name, leaves in groups.items():
         if name in st.struct_fields:
             continue
@@ -2069,7 +2079,23 @@ def _dyn_index(ctx: CoroCtx, e):
                 n = _array_len(ctx, x.value)
             if n is not None:
                 return x, _path_name(x.value), n, "array"
+            n = _label_array_len(ctx, x.value)
+            if n:
+                return x, _handle_path(x.value), n, "label array"
     return None
+
+
+def _label_array_len(ctx: CoroCtx, e) -> int:
+    """The number of copies of label array *e* (``self.L.R``: ``L.R[0]``,
+    ``L.R[1]``, ... are sub-action handles, replicate P3.2), or 0."""
+    name = _handle_path(e)
+    st = proc_state(ctx)
+    if name is None or _in_comp_fn(st):
+        return 0
+    n = 0
+    while "%s[%d]" % (name, n) in st.struct_fields:
+        n += 1
+    return n
 
 
 def _subst(e, node, k: int):
@@ -2174,6 +2200,21 @@ def _comp_data(ctx: CoroCtx, e):
         [("comp", slot) for _, slot, _ in typed]))
 
 
+def _handle_path(e) -> Optional[str]:
+    """``self.L.R[1]`` -> ``"L.R[1]"``: a path of names and constant indices
+    from ``self``, or None."""
+    if isinstance(e, E.ExprAttribute):
+        if isinstance(e.value, E.TypeExprRefSelf):
+            return e.attr
+        base = _handle_path(e.value)
+        return None if base is None else "%s.%s" % (base, e.attr)
+    if (isinstance(e, E.ExprSubscript) and isinstance(e.slice, E.ExprConstant)
+            and isinstance(e.slice.value, int)):
+        base = _handle_path(e.value)
+        return None if base is None else "%s[%d]" % (base, e.slice.value)
+    return None
+
+
 def _place(ctx: CoroCtx, e) -> Optional[_Place]:
     """Where struct-valued *e* lives, or None if *e* is not a struct place.
 
@@ -2207,13 +2248,13 @@ def _place(ctx: CoroCtx, e) -> Optional[_Place]:
         t, i = _member(base, e)
         if isinstance(t, StructT):
             return _Place(t, base.locs[i:i + len(t.leaves)])
-    if (isinstance(e, E.ExprSubscript) and isinstance(e.value, E.ExprAttribute)
-            and isinstance(e.value.value, E.TypeExprRefSelf)
-            and isinstance(e.slice, E.ExprConstant) and isinstance(e.slice.value, int)):
-        # An element of a handle array: `self.bs[1]`.
+    if (isinstance(e, E.ExprSubscript) and isinstance(e.slice, E.ExprConstant)
+            and isinstance(e.slice.value, int)):
+        # An element of a handle array or of a label array: `self.bs[1]`,
+        # `self.L.R[1]` (11.8.3; replicate P3.1).
         st = proc_state(ctx)
-        name = "%s[%d]" % (e.value.attr, e.slice.value)
-        if not _in_comp_fn(st) and name in st.struct_fields:
+        name = _handle_path(e)
+        if name is not None and not _in_comp_fn(st) and name in st.struct_fields:
             return _sub_action_place(ctx, name, e)
     if isinstance(e, E.ExprSubscript) and _is_list(ctx, e.value):
         et = type_of(ctx, e.value).elem
@@ -2960,8 +3001,20 @@ def _import_ret_t(rt) -> T:
     return T(min(int(rt[0] or 32), 64), bool(rt[1]))
 
 
+def _label_array_size(ctx: CoroCtx, e) -> int:
+    """``R.size()`` of a replicate label array (11.5.1.1 e): the number of
+    copies, one ``R[i]`` handle each (replicate P3.3); else 0."""
+    f = e.func
+    if (e.args or not isinstance(f, E.ExprAttribute) or f.attr != "size"
+            or isinstance(f.value, E.ExprSubscript)):
+        return 0
+    return _label_array_len(ctx, f.value)
+
+
 def _call_type(ctx: CoroCtx, e) -> T:
     f = e.func
+    if _label_array_size(ctx, e):
+        return I32
     if not e.args and isinstance(f, E.ExprAttribute) and f.attr in ("size", "sum") \
             and _array_len(ctx, f.value) is not None:
         return FLOAT64 if f.attr == "sum" and _array_elem_float(ctx, f.value) else I32
@@ -3028,6 +3081,9 @@ def _call(ctx: CoroCtx, e) -> Tuple[Optional[int], Optional[T]]:
     d = _dyn_index(ctx, e)
     if d is not None:
         return _call_dispatch(ctx, e, d)
+    n = _label_array_size(ctx, e)
+    if n:
+        return _const(ctx, n), I32
     am = _array_method(ctx, e)
     if am is not None:
         return am
