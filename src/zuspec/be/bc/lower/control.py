@@ -17,7 +17,9 @@ from zuspec.ir.core import expr as E
 
 from ..model import Op
 from .context import CoroCtx
-from .procedural import eval_expr, type_of, _array_len, _is_list, _Var, proc_state
+from .procedural import (eval_expr, ev, type_of, _array_len, _is_list, _Var,
+                         proc_state, compare_regs, _message)
+from ..model import BUILTIN_ERROR_MSG
 from .types import I32
 from .errors import LoweringError
 
@@ -70,7 +72,7 @@ def lower_loop(ctx: CoroCtx, s: SC.ScLoop) -> None:
                 "only", loc=getattr(s, "loc", None))
         _lower_counted(ctx, SC.ScLoop(
             kind="repeat", count=E.ExprConstant(value=n), index_var=s.index_var,
-            body=s.body, scope=s.scope).copy_loc(s))
+            body=s.body, scope=s.scope).copy_loc(s), check_neg=False)
     elif s.kind == "whiledo":
         _lower_whiledo(ctx, s)
     elif s.kind == "dowhile":
@@ -105,16 +107,20 @@ def _lower_foreach_coll(ctx: CoroCtx, s: SC.ScLoop) -> None:
                        args=[])
     _lower_counted(ctx, SC.ScLoop(
         kind="repeat", count=count, index_var=s.index_var, body=s.body,
-        scope=s.scope).copy_loc(s))
+        scope=s.scope).copy_loc(s), check_neg=False)
 
 
-def _lower_counted(ctx: CoroCtx, s: SC.ScLoop) -> None:
+def _lower_counted(ctx: CoroCtx, s: SC.ScLoop, check_neg: bool = True) -> None:
     if s.count is None:
         raise LoweringError("repeat loop has no count expression",
                             loc=getattr(s, "loc", None))
     # Evaluate the bound once; keep the induction variable in a frame-local slot
     # so the body's references to ``index_var`` resolve to the live counter.
-    n = eval_expr(ctx, s.count)
+    n, nt = ev(ctx, s.count)
+    if check_neg and nt.signed and not (
+            isinstance(s.count, E.ExprConstant)
+            and isinstance(s.count.value, int) and s.count.value >= 0):
+        _check_count_not_negative(ctx, s, n)
     slot = ctx.local_slot(s.index_var or _synthetic_index(ctx))
     ctx.emit(Op.ST_LOCAL, (ctx.emit_const(0), slot))
 
@@ -145,6 +151,24 @@ def _lower_counted(ctx: CoroCtx, s: SC.ScLoop) -> None:
     ctx.emit(Op.ST_LOCAL, (inc, slot))
     ctx.emit(Op.BR, (top,))
     _patch_target(ctx, brz, len(ctx.code))
+
+
+def _check_count_not_negative(ctx: CoroCtx, s: SC.ScLoop, n: int) -> None:
+    """Stop the run when a signed repeat/replicate count is negative.
+
+    LRM 11.5.1.1 a): a replicate count is a non-negative integer; repeat
+    gets the same check (and the same text).  Registers hold the raw two's-complement bits, so
+    the loop's own ``i < n`` would read -1 as a huge unsigned bound and run
+    (nearly) forever.
+    """
+    what = getattr(s, "construct", "repeat") or "repeat"
+    neg = compare_regs(ctx, Op.CMP_LT, n, ctx.emit_const(0), I32)
+    ok = ctx.emit(Op.BRZ, (neg, 0))
+    call = E.ExprCall(func=E.ExprRefUnresolved(name="error"), args=[
+        E.ExprConstant(value="%s count evaluated to %%d (LRM 11.5.1.1 a)" % what),
+        s.count]).copy_loc(s)
+    _message(ctx, call, BUILTIN_ERROR_MSG)
+    _patch_target(ctx, ok, len(ctx.code))
 
 
 def _lower_whiledo(ctx: CoroCtx, s: SC.ScLoop) -> None:

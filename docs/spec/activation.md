@@ -187,6 +187,41 @@ A node in no cone solves `arg0` exactly as `SOLVE` would (P1-D3). Only a type
 with a node in some cone emits `SOLVE_NODE`, so a model with no cone keeps its
 bytecode.
 
+## Replicate copies
+
+A `replicate` site reaches bc as ir-core's one record of it,
+`ScNodeArray` (`xf/pss_lower/action_tree.py`), whose realization says how
+its copies are laid out. bc adds no instruction for any of them; each is
+built from the nodes, scopes and branches above:
+
+- **UNROLL** (a constant count with a label array, or directly under
+  `parallel`/`schedule`/`select`): one node per copy. Copy k of a label array
+  `R[]` is the sub-activity `R[k]`; its handles are reached by path
+  (`R[1].p.x`, `L.R[1].p.x`) on the same slots as its node.
+  `R.size()` is the count.
+- **BOUNDED** (a rand count with an upper bound, at most 64): one node per
+  copy up to the bound; copy k sits in an `if (count > k)` scope, so it runs
+  only when k < count. In a sequence the copies follow each other; directly
+  under `parallel`/`schedule` each guarded copy is a branch, and under
+  `join_first`/`join_select` a copy that does not run is not counted. In a
+  `select` each guarded copy is an alternative. `R.size()`, `foreach R` and
+  `R[k]` with a variable `k` read the count, so they reach live copies only.
+- **LOOP** (no label array): one node, reused for each copy. An unlabeled
+  replicate that a later node depends on (a constraint or a `with` reaching
+  it, LRM Ex 115) is first rewritten into one copy each
+  (guarded ones, as for BOUNDED, for a rand count).
+
+A count that is negative at run time stops the run with an error.
+
+**Locks across copies.** Concurrent branches of a `parallel` lock at once
+(LRM 11.3.4), so the lock probe at a `parallel` finds an instance of each
+locked pool for every branch. A branch whose locks find no room and whose
+scope is an `if` (a guarded copy) is set aside in `unlockable` rather than
+failing the solve: the solve then picks a count that leaves it out, and the
+error is raised only if that branch is taken. ir-core adds the matching
+constraint, count <= (pool size - other branches' locks) / locks per copy,
+so a rand count is not solved larger than the pool allows.
+
 ## The activation table
 
 `ZbcModel.activations` maps an entry coroutine to its `ActivationTable`

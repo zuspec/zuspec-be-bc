@@ -46,6 +46,8 @@ def lower_coroutine(coro, lowerer: Lowerer,
 
     ctx = CoroCtx.create(lowerer, list(form.frame_locals), coro_name=coro.name)
     ctx.src_fields = list(getattr(coro, "fields", []) or [])
+    ctx.src_subtree = list(getattr(coro, "subtree", []) or [])
+    ctx.src_paths = dict(getattr(coro, "paths", None) or {})
     ctx.action_type = getattr(coro, "action_type", None)
     init_proc_state(ctx, coro)
     ctx.cov_sample = next((s for s in coro.body if isinstance(s, SC.ScExecBlock)
@@ -90,6 +92,7 @@ def new_ctx_like(ctx: CoroCtx, name: str) -> CoroCtx:
     function's form): the same object layout, action type and component."""
     sub = CoroCtx.create(ctx.lowerer, [], coro_name=name)
     sub.src_fields = ctx.src_fields
+    sub.src_subtree, sub.src_paths = ctx.src_subtree, ctx.src_paths
     sub.action_type = ctx.action_type
     init_proc_state(sub, SC.ScCoroutine(name=name, body=[], **branch_inherit(ctx)))
     st, src = proc_state(sub), proc_state(ctx)

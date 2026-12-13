@@ -1107,6 +1107,10 @@ class Activation:
         self.outputs: Dict[int, Dict[int, List[list]]] = {}
         #: parallel scope -> (entered at, per branch: pool id -> footprint)
         self.footprint: Dict[int, Tuple[int, List[Dict[int, int]]]] = {}
+        #: P5.7: a conditional branch of a parallel whose locks the others
+        #: leave no room for (branch scope -> the error): raised only if
+        #: the branch is taken
+        self.unlockable: Dict[int, str] = {}
         #: G5: inferred node -> the parallel it runs before (``par_infer``);
         #: no footprint of that parallel, or of a block in it, applies to it
         self.hoisted: Dict[int, int] = {}
@@ -1198,6 +1202,8 @@ class Activation:
         for sc in t.scope_nested[scope]:
             self.entered[sc] = False
         self.entered[scope] = True
+        if scope in self.unlockable:
+            raise ScopeUnsatError(self.unlockable[scope])
         if self.plan is not None:
             self._plan_scope(scope)
         self.clock += 1
@@ -1258,8 +1264,13 @@ class Activation:
         # first, the others in their order; the first order is the branches'
         # own, so a seed that succeeded there keeps its result.
         order = list(range(len(par.branches)))
+        for br in par.branches:
+            self.unlockable.pop(br.key, None)
+        K = SC.ScopeKind
         tries = 2 * len(order) + 1
-        for attempt in range(tries):
+        attempt = -1
+        while True:
+            attempt += 1
             got = self._probe_branches(scope, order, branch_of,
                                        seed + attempt * len(order))
             if not isinstance(got[0], int):
@@ -1269,11 +1280,21 @@ class Activation:
                 n = t.nodes[member]
                 pools = ", ".join(sorted("%s@%d" % (t.pools[p].name, t.pools[p].inst)
                                          for p in par.shared))
-                raise ScopeUnsatError(
-                    "branch %d of a parallel cannot lock: %r (%s) has no "
-                    "instance of %s left that the other branches do not lock "
-                    "(LRM 11.3.4: concurrent claims are not serialized)"
-                    % (bi, n.path or "<root>", n.type_qname, pools))
+                msg = ("branch %d of a parallel cannot lock: %r (%s) has no "
+                       "instance of %s left that the other branches do not lock "
+                       "(LRM 11.3.4: concurrent claims are not serialized)"
+                       % (bi, n.path or "<root>", n.type_qname, pools))
+                key = par.branches[bi].key
+                if (isinstance(key, int) and len(order) > 1 and t.tree.scopes[key].kind
+                        in (K.IF_THEN, K.IF_ELSE)):
+                    # P5.7: a branch under an `if` (a guarded copy of a
+                    # replicate, say) may not run: probe the others without
+                    # it, and fail only if it is taken
+                    self.unlockable[key] = msg
+                    order.remove(bi)
+                    attempt -= 1
+                    continue
+                raise ScopeUnsatError(msg)
             order.remove(bi)
             order.insert(0, bi)
         fps, reserved = got
