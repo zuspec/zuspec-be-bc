@@ -12,8 +12,8 @@ dependencies = [
     # 0.2.0: the action and component trees, the slot layout, typed literals;
     # 0.3.0: StmtIfChain; 0.4.0: ScSolveArray, comp_tree.HANDLE,
     # DataTypeBundle, StmtTargetCode, the flow and resource tables;
-    # 0.5.0: released with this one.
-    "zuspec-ir-core>=0.5.0",
+    # 0.5.0: scenario shapes; 0.6.0: ScNodeArray (replicate).
+    "zuspec-ir-core>=0.6.0",
     # Constraints lower through zuspec.solver.translate; 0.2.0: list arrays,
     # ranked softs, part selects; 0.2.1: x ** k with a constant exponent.
     "zuspec-solver>=0.2.1",
