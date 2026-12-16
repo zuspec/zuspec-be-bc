@@ -30,6 +30,7 @@ is exactly the unsigned 64-bit arithmetic this module had before types.
 """
 
 import contextlib
+import copy
 import os
 import re
 import dataclasses as dc
@@ -3690,6 +3691,13 @@ def _mem_call(ctx: CoroCtx, name: str, e):
     if ex is not None:
         fn = ctx.lowerer.comps.function(ex.type_qname, name, ctx.lowerer.functions)
         if fn is not None:
+            nparams = len(getattr(getattr(fn, "args", None), "args", []) or [])
+            if len(e.args) == want + 1 and nparams == want:
+                # A legacy override leaves the descriptor out (pssparser
+                # override-fewer-params); the caller writes against the base
+                # prototype, so the descriptor argument is dropped.
+                e = copy.copy(e)
+                e.args = list(e.args[:want])
             return _inline(ctx, fn, e, ex)
     h = _eval_for(ctx, e.args[0], CHANDLE)
     if name == "addr_value":
