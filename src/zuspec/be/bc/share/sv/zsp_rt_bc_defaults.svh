@@ -168,6 +168,9 @@
       sev = 0;
       return "";
     endfunction
+    virtual function int message_level();
+      return 0;
+    endfunction
     virtual function string test_name(int i);
       return "";
     endfunction

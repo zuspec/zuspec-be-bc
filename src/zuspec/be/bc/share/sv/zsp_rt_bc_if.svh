@@ -152,10 +152,13 @@ interface class zsp_rt_bc_if;
   // Build the component tree again (a fresh one for the next test); 0, or -1
   // (`error(0)`).
   pure virtual function int fresh();
-  // message()/error()/fatal() text the runs produced, oldest first; "" when
-  // none is left; `sev` 0 message, 1 error, 2 fatal, 3 runtime. An engine
-  // that prints its own messages has none.
+  // print()/message()/error()/fatal() text the runs produced, oldest first;
+  // "" when none is left; `sev` 0 message, 1 error, 2 fatal, 3 runtime, 4
+  // print. An engine that prints its own messages has none.
   pure virtual function string message_next(output int sev);
+  // Of the text `message_next` returned last: the level of a message(), the
+  // status of a fatal(), else 0.
+  pure virtual function int message_level();
   // Test `i` as `comp::fn`; "" past the last.
   pure virtual function string test_name(int i);
   // The error test `i` expects (`@pssunit_pkg::expect_error`), or "".

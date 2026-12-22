@@ -104,6 +104,7 @@ package zsp_rt_bc_pkg;
       pure virtual function int event_id(input string path);
       pure virtual function string string_at(input int idx);
       pure virtual function string api_check(input string spec);
+      pure virtual function int message_level();
       pure virtual function string test_name(input int i);
       pure virtual function string test_expect(input int i);
       pure virtual function string hook(
@@ -577,6 +578,16 @@ package zsp_rt_bc_pkg;
           void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyUnicode_FromString(spec)));
           __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "api_check", __args);
           __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function int message_level();
+          pyhdl_if::PyObject __res;
+          int __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "message_level", __args);
+          __ret = int'(pyhdl_if::PyLong_AsLong(__res));
           pyhdl_if::PyGILState_Release(state);
           return __ret;
       endfunction
@@ -1456,6 +1467,11 @@ package zsp_rt_bc_pkg;
       if (m == "") return "";
       sev = int'(m.getc(0)) - 48;
       return (m.len() > 1) ? m.substr(1, m.len() - 1) : " ";
+    endfunction
+
+    virtual function int message_level();
+      sync();
+      return py.message_level();
     endfunction
 
     virtual function string test_name(int i);

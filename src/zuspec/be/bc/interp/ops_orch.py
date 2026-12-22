@@ -342,6 +342,15 @@ def _file_builtin(vm, frame, fn_id, args):
     return None
 
 
+#: ``VM.on_message``'s severity: rt-eng's ``ZBC_MSG_SEV_*`` (zbc_interp.h)
+MSG_INFO, MSG_FATAL, MSG_PRINT = 0, 2, 4
+
+
+def _int32(v: int) -> int:
+    """``v``'s low 32 bits as a signed int (an SV ``int``)."""
+    return ((v & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+
+
 def _builtin(vm, frame, fn_id, args, ins=None, m=0):
     """The interpreter's own imports: ``message()`` and LRM-mandated errors.
     ``m``: the frame's debug events (access, message) to raise."""
@@ -375,7 +384,12 @@ def _builtin(vm, frame, fn_id, args, ins=None, m=0):
             f.flush()
             return
         if fn_id in (BUILTIN_MESSAGE, BUILTIN_PRINT):    # print(): any verbosity
-            vm.out(line)
+            if vm.on_message is None:
+                vm.out(line)
+            elif fn_id == BUILTIN_PRINT:
+                vm.on_message(MSG_PRINT, 0, line)
+            else:
+                vm.on_message(MSG_INFO, _int32(vals[0]), line)
             if m & ev.EV_MESSAGE:
                 vm.events.event(ev.MESSAGE, coro=frame.id, src_ref=ins.src_ref,
                                 detail={"severity": "info", "level": vals[0],
@@ -390,6 +404,8 @@ def _builtin(vm, frame, fn_id, args, ins=None, m=0):
         # error()/fatal(): the run stops here, located by the dispatch loop
         if fn_id == BUILTIN_ERROR_MSG:
             raise VMError("error: " + line)
+        if vm.on_message is not None:
+            vm.on_message(MSG_FATAL, _int32(vals[0]), line)
         raise VMError(f"fatal (status {vals[0]}): {line}")
     if fn_id == BUILTIN_ERROR:
         raise VMError(vm.model.strings[args[0]])

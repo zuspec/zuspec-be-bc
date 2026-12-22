@@ -162,9 +162,11 @@ class Engine:
         #: call -> (outer call, req_id): started inside that request
         #: (``call_inside``)
         self.inside = {}
-        #: message() lines for SV, oldest first, each "<sev><text>"
+        #: message() lines for SV, oldest first, each ("<sev><text>", level)
         #: (``message_pop``)
         self.messages = []
+        #: the level of the line ``message_pop`` returned last
+        self.popped_level = 0
 
     # -- set-up ------------------------------------------------------------ #
 
@@ -267,21 +269,32 @@ class Engine:
             attach(model)
         self.session = Session(model, platform=plat, events=_Events(),
                                out=self.message)
+        self.session.on_message = self.on_message
         self.session.construct(root_type)
         self.root_type = root_type
         self.root = root
         self.run_started = False
 
-    def message(self, line: str, sev: int = 0) -> None:
+    def on_message(self, sev: int, level: int, text: str) -> None:
+        """A print(), message() or fatal() of the VM (``VM.on_message``)."""
+        self.message(text, sev, level)
+
+    def message(self, line: str, sev: int = 0, level: int = 0) -> None:
         """A ``message()`` line, kept for SV (``message_pop``) rather than
         printed: Python's stdout is not the simulator's, so a printed line
         lands out of order with the bench's, or inside one (bug 22)."""
-        self.messages.append(f"{sev}{line}")
+        self.messages.append((f"{sev}{line}", level))
 
     def message_pop(self) -> str:
         """The oldest line ``message`` kept, its severity digit first;
         "" when none is left (SV's ``message_next``)."""
-        return self.messages.pop(0) if self.messages else ""
+        line, self.popped_level = self.messages.pop(0) if self.messages else ("", 0)
+        return line
+
+    def message_level(self) -> int:
+        """Of the line ``message_pop`` returned last: a message()'s level, a
+        fatal()'s status, else 0."""
+        return self.popped_level
 
     def set_seed(self, seed: int) -> int:
         """Make ``seed`` the session's seed (SV ``+pssvm.seed``) and build the

@@ -177,6 +177,10 @@ class VM:
                 self.cov_pool.setdefault((root, node, of), {})[comp] = i
         #: where message() lines go: one call per line, without the newline
         self.out = out or (lambda line: print(line, flush=True))
+        #: ``on_message(sev, level, text)``, or None: takes message() and print()
+        #: lines in place of ``out``, with their kind (``MSG_*``), and hears a
+        #: fatal() (``level``: its status) before it stops the run
+        self.on_message = None
         #: the run's message verbosity (21.1.3): NONE=0 LOW=1 MEDIUM=2 HIGH=3 FULL=4
         self.verbosity = verbosity
         #: the host a call yields to (``host.HostCall``; docs/spec/host-abi.md),

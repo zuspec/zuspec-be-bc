@@ -51,6 +51,10 @@ class Session:
     #: register fake whose values follow the simulation); None: none
     platform = None
 
+    #: each VM's ``on_message`` (interp/vm.py), or None; set it before
+    #: :meth:`construct`
+    on_message = None
+
     def __init__(self, model, seed: int = 0,
                  out: Optional[Callable[[str], None]] = None,
                  events=None, watch: int = 0, memory=None, imports=None,
@@ -115,6 +119,7 @@ class Session:
                 sink=MemorySink(), out=self.out, solve_cache=cache,
                 events=self.events, memory=self.memory,
                 import_provider=self.imports)
+        vm.on_message = self.on_message
         if self.watch:
             vm.watch(self.watch)
         self._setup_vm(vm)

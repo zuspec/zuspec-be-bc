@@ -141,3 +141,53 @@ def test_message_lines_wait_for_sv_in_order(tmp_path, capsys):
     e.session.vm.out("third")
     assert capsys.readouterr().out == ""
     assert [e.message_pop() for _ in range(4)] == ["0first", "0", "0third", ""]
+
+
+def test_sv_hears_the_kind_and_level_of_each_text(tmp_path, capsys):
+    """print() is 4, message() 0 with its level, fatal() 2 with its status
+    (``message_level``); error() is only the call's error."""
+    from zuspec.be.bc.interp import host as H
+    from zuspec.be.bc.model import (BUILTIN_ERROR_MSG, BUILTIN_FATAL_MSG, BUILTIN_MESSAGE,
+                                    BUILTIN_PRINT, CoroDescriptor, EntryPoint, Instr, Op,
+                                    ZbcModel)
+    path = _comp_image(tmp_path)
+    m = ZbcModel.from_bytes(open(path, "rb").read())
+    m.messages = [{"fmt": f"t{i}", "args": [], "slots": [0]} for i in range(5)]
+
+    def says(name, *calls):
+        code = []
+        for fn_id, level, i in calls:
+            code += [Instr(Op.CONST, args=(0,), imm=level & 0xFFFFFFFF),
+                     Instr(Op.ST_LOCAL, args=(0, 0)), Instr(Op.CONST, args=(1,), imm=i),
+                     Instr(Op.IMPORT, args=(fn_id, 0xFFFFFFFF, 1))]
+        m.entries[f"C::{name}"] = EntryPoint(coro=len(m.coros), kind="function",
+                                             comp_type="C")
+        m.coros.append(CoroDescriptor(name=name, code=code + [Instr(Op.RET)],
+                                      frame_locals=["$level"]))
+
+    says("dies", (BUILTIN_PRINT, 0, 0), (BUILTIN_MESSAGE, 0, 1), (BUILTIN_FATAL_MSG, -3, 2))
+    says("errs", (BUILTIN_ERROR_MSG, 0, 3))
+    open(path, "wb").write(m.to_bytes())
+    e = shim.Engine()
+    assert e.load(path) == 0, e.error(0)
+
+    def run(name):
+        h = e.call_start(f"C::{name}")
+        assert e.run(h) == H.ERROR
+        err = e.error(h)
+        e.call_end(h)
+        got = []
+        while line := e.message_pop():
+            got.append((line, e.message_level()))
+        return got, err
+
+    got, err = run("dies")
+    assert got == [("4t0", 0), ("0t1", 0), ("2t2", -3)]
+    # the start zsp_rt_bc_common.svh knows a fatal() by (is_pss_fatal)
+    assert err.startswith('{"message": "fatal (status ')
+    got, err = run("errs")
+    assert got == [] and err.startswith('{"message": "error: t3"')
+    e.session.on_message(0, 2, "m")
+    assert (e.message_pop(), e.message_level()) == ("0m", 2)
+    assert (e.message_pop(), e.message_level()) == ("", 0)
+    assert capsys.readouterr().out == ""

@@ -477,15 +477,19 @@ METHODS: List[M] = [
       refuse="-1",
       py="drop_all();\nresult_c.delete();\nsync();\nreturn py.fresh();"),
     M("message_next", "string", _p("output int sev"),
-      "message()/error()/fatal() text the runs produced, oldest first; "
-      "\"\" when none is left; `sev` 0 message, 1 error, 2 fatal, 3 "
-      "runtime. An engine that prints its own messages has none.",
+      "print()/message()/error()/fatal() text the runs produced, oldest "
+      "first; \"\" when none is left; `sev` 0 message, 1 error, 2 fatal, 3 "
+      "runtime, 4 print. An engine that prints its own messages has none.",
       value="{sev = 0;\nreturn \"\";",
       # pyvm keeps its lines for SV (bug 22): "<sev><text>" (48: '0'); an empty
       # line comes back as " ", since "" ends the drain
       py="string m;\nsync();\nm = py.message_pop();\nsev = 0;\n"
          "if (m == \"\") return \"\";\nsev = int'(m.getc(0)) - 48;\n"
          "return (m.len() > 1) ? m.substr(1, m.len() - 1) : \" \";"),
+    M("message_level", "int", _p(),
+      "Of the text `message_next` returned last: the level of a message(), "
+      "the status of a fatal(), else 0.",
+      value="0"),
     # -- tests and hooks (pssvm_runner) ------------------------------------ #
     M("test_name", "string", _p("int i"),
       "Test `i` as `comp::fn`; \"\" past the last.",
@@ -577,6 +581,7 @@ TRANSPORT_EXTRA = [
      "self.e.req_all(h, rid)"),
     ("error", "string", _p("int h"), "self.e.error(h)"),
     ("message_pop", "string", _p(), "self.e.message_pop()"),
+    ("message_level", "int", _p(), "self.e.message_level()"),
     ("report", "int", _p("int h", "string kind", "longint unsigned t_fs",
                          "string js"),
      "self.e.report(h, kind, t_fs, js)"),

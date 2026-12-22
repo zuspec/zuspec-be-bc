@@ -179,10 +179,29 @@
       return 0;
     endfunction
 
-    // A message()/error()/fatal() the engine formatted (`sev` as
-    // zsp_rt_bc_if::message_next).
+    // A text the engine formatted (`sev` as zsp_rt_bc_if::message_next):
+    // error() and runtime errors, and what the three functions below do not
+    // take.
     virtual function void message(int sev, string text);
       $display("PSSVM-MSG: %s", text);
+    endfunction
+
+    // A print().
+    virtual function void print_text(string text);
+      message(4, text);
+    endfunction
+
+    // A message() at `level` (NONE 0 .. FULL 4).
+    virtual function void message_text(int level, string text);
+      message(0, text);
+    endfunction
+
+    // A fatal() with `status`; its call fails after this. 1: reported here,
+    // so the listeners are told not to report it again
+    // (zsp_rt_bc_event::reported).
+    virtual function bit fatal_text(int status, string text);
+      message(2, text);
+      return 0;
     endfunction
 
     // One engine tick is 10**time_exp s; zsp_rt_bc_ctxt sets it from the
@@ -220,6 +239,8 @@
     string          msg;
     int             call_id;
     string          entry;
+    // The platform has reported it (zsp_rt_bc_platform_if::fatal_text).
+    bit             reported;
   endclass
 
   // Functions: a listener may not consume time.
@@ -422,8 +443,9 @@
     // Call `h` (on `entry`) ended in ERROR with `msg`: the listeners hear
     // it. When the engine stopped on a fatal, they hear the fatal instead,
     // once (the calls it released have no event of their own); with no
-    // listener, the fatal ends the simulation.
-    function void call_failed(int h, string entry, string msg);
+    // listener, the fatal ends the simulation. `reported`: the platform has
+    // reported this error (a PSS fatal()).
+    function void call_failed(int h, string entry, string msg, bit reported = 0);
       zsp_rt_bc_event e;
       string f = fatal();
       if (f == "") fatal_seen = "";
@@ -441,6 +463,7 @@
       end
       e.sev = ZSP_RT_BC_SEV_ERROR;
       e.msg = msg;
+      e.reported = reported;
       foreach (listeners[i]) listeners[i].on_error(e);
     endfunction
   endclass
@@ -503,6 +526,8 @@
     // on `notified` (it is asked only while one is: a crossing per yield)
     protected longint     progress_seen = -1;
     protected int         n_waiting;
+    // The platform reports PSS fatal()s itself (what fatal_text returned).
+    protected bit         fatal_reported;
 
     function new(zsp_rt_bc_base eng, zsp_rt_bc_platform_if platform);
       engine = eng;
@@ -713,17 +738,37 @@
       plat.access(req, rdata);
     endtask
 
-    // Print the message() lines the engine kept (plat.message), oldest first.
+    // Hand the texts the engine kept to the platform, oldest first.
     function void drain_messages();
       int sev;
       for (string m = engine.message_next(sev); m != ""; m = engine.message_next(sev))
-        plat.message(sev, m);
+        case (sev)
+          0:       plat.message_text(engine.message_level(), m);
+          2:       fatal_reported = plat.fatal_text(engine.message_level(), m);
+          4:       plat.print_text(m);
+          default: plat.message(sev, m);
+        endcase
+    endfunction
+
+    // Is `err` (engine.error) a PSS fatal()? Its message starts with "fatal
+    // (status"; an error()'s starts with "error: ", whatever its text.
+    protected function bit is_pss_fatal(string err);
+      string c = "{\"message\":\"fatal (status ";    // the C engine
+      string p = "{\"message\": \"fatal (status ";   // pyvm (json.dumps)
+      return (err.len() >= c.len() && err.substr(0, c.len() - 1) == c)
+          || (err.len() >= p.len() && err.substr(0, p.len() - 1) == p);
+    endfunction
+
+    // Has the platform reported engine error `err` already (a PSS fatal(),
+    // drained before this)? `err` "": has it reported any fatal() so far?
+    function bit platform_reported(string err = "");
+      return fatal_reported && (err == "" || is_pss_fatal(err));
     endfunction
 
     protected function void fail(int h, string entry);
       last_error = engine.error(h);
       n_errors++;
       $display("PSSVM-ERROR: %s: %s", entry, last_error);
-      engine.call_failed(h, entry, last_error);
+      engine.call_failed(h, entry, last_error, platform_reported(last_error));
     endfunction
   endclass
