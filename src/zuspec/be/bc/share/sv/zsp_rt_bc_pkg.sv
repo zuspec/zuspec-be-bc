@@ -1074,7 +1074,7 @@ package zsp_rt_bc_pkg;
       e.py = py_new();
       if (e.py == null) return null;
       if (e.py.load(img, opts) != 0) begin
-        $display("PSSVM-ERROR: load %s: %s", img, e.py.error(0));
+        zsp_rt_bc_load_failed(e, img, e.py.error(0));
         return null;
       end
       zsp_rt_bc_loaded(e, dbg_start);

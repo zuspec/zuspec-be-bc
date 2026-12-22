@@ -487,6 +487,20 @@
     void'(e.dbg_wait("start"));
   endfunction
 
+  // `load` of either variant: building the tree of image `img` failed (`why`:
+  // the engine's error). No platform exists yet to take what init_down and
+  // init_up said, and `e` is dropped: print its texts here, oldest first.
+  function void zsp_rt_bc_load_failed(zsp_rt_bc_base e, string img, string why);
+    int sev;
+    for (string m = e.message_next(sev); m != ""; m = e.message_next(sev))
+      case (sev)
+        0, 4:    $display("%s", m);    // message(), print()
+        2:       $display("PSS fatal (status %0d): %s", e.message_level(), m);
+        default: $display("PSS error: %s", m);
+      endcase
+    $display("PSSVM-ERROR: load %s: %s", img, why);
+  endfunction
+
   // An engine and its platform. `call` runs one entry to completion; fork
   // calls for parallel operations on the one model. Each request a call
   // has outstanding is served by an SV process of its own: by the handler
