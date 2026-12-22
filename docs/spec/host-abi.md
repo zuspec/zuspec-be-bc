@@ -151,8 +151,9 @@ request names the API and the function. Built-in APIs:
 | `seq` (2) | `start` | yes | start a named host sequence with arguments (reserved) |
 | user APIs (≥ 16) | the PSS `import` functions, grouped by the package or component that declares them | per function | `args` in the value ABI |
 
-A **blocking** function may consume host time; a **non-blocking** one
-(`target` functions, solve-time functions) must be completed without
+A **blocking** function may consume host time: every `import target`
+function, with or without a result. A **non-blocking** one (any other
+import, such as `import solve`) must be completed without
 consuming time, but still yields: every host-visible effect yields. Builtins
 that touch nothing outside (`print`, `error`, string formatting) do not
 yield. The std_pkg file functions (`file_open`, `file_close`, `file_exists`,
@@ -248,7 +249,7 @@ same calls resolve both forms: `zbrt_string(e, v)`, `HostCall.string(v)`,
 completes; a host that keeps it copies it.
 
 **String results (F6.3b2).** An import declared to return a `string`
-answers with text, not a value: the host calls `pssvm_string_ret(e, req_id,
+answers with text, not a value. For a heap engine the host calls `pssvm_string_ret(e, req_id,
 i, text, len)` (`i` = result leaf, 0 for a scalar) before `zbrt_complete` (whose `data` is then ignored); the
 engine makes a heap string from the bytes and the caller's result slot gets
 its handle. The Python hosts answer with `HostCall.ret_string(req_id, text, i)` (or
@@ -257,13 +258,11 @@ tuple; an `ImportProvider` returns the `str` itself); in SV, the platform's
 `call_import` sets `zsp_rt_bc_req.ret_s[i]` (keyed by leaf, so an empty string
 is still an answer) and `zsp_rt_bc_ctxt` stages each with
 `zsp_rt_bc::string_ret` before `complete` (pyhdl-if
-`ZspRtBcPy.string_ret`; the C engine's variant has none until the C engine
-has a heap, M14, and keeps the base's refusal). The image's `imports` metadata marks
+`ZspRtBcPy.string_ret`; the C engine's `zbrt_dpi_string_ret`). The image's `imports` metadata marks
 such a result `ret_type` = `[64, false, "string"]`. A string field of a
-struct result is staged the same way, with its leaf index. The C engine has
-no heap until M14, so it refuses images with string results like any other
-heap op (heap.md section 9); pssc refuses such an image for engine `c`
-before the run (`check_model` in `pssc.testing.native`).
+struct result is staged the same way, with its leaf index. The C engine
+has no heap until M14: it keeps the text in a table of the engine instead
+(heap.md section 9).
 
 **Chandle arguments and results (F6.7).** A `chandle` is an opaque 64-bit
 value: it crosses an import, either way, as an unsigned u64 like any scalar
@@ -686,6 +685,16 @@ q::cfg with no linked handler ...`), a wait. The pssc gate refuses a
 target import reachable from construction at compile time; the engine's
 check is the backstop. A construction that fails is a **fatal**: there is
 no tree, no handle, and the listeners hear it.
+
+A host that cannot link a C handler, such as an SV testbench, uses
+**`zbrt_new_root(e, type, seed)`** in place of `zbrt_new_obj(e, type, 0,
+seed)`. A non-blocking import with no handler linked is then held for the
+host: the call returns 0, `zbrt_new_root_request` is the import, and
+`zbrt_new_root_answer` goes on, to the next import or the root's handle.
+`zbrt_new_root_refuse` fails the construction as a missing handler does.
+Everything else that would yield is still `construct-yield`. In SV,
+`construct_with(plat)` before `new_obj` has the platform's function
+`call_solve_import` serve them. C engine only: pyvm under SV does not.
 
 ## Linking
 

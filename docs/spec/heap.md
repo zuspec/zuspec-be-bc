@@ -178,7 +178,7 @@ must not enter the host ABI.
 
 - Python engine (oracle): implements everything here (F6.9c on).
 - C engine (`zuspec-rt-eng`): no heap until M14 ("heap last"). `zbc_run`
-  refuses an image that contains `HEAP`, or an `IMPORT` of the builtins
+  refuses an image that contains a `HEAP` op other than `STR_EQ`, or an `IMPORT` of the builtins
   `file_read` / `file_read_lines` / `file_write_lines` (they make or read heap
   values; [host-abi.md](host-abi.md)), before running anything:
   `ZBC_ERR_UNSUPPORTED_OP`, `halted_op` = `HEAP`, and the message names the
@@ -187,3 +187,8 @@ must not enter the host ABI.
   lists heap cases as refused by design; the simulator proof of heap cases
   runs on pyvm. The c-engine parity work (2026-12) kept this refusal: no lab
   needs heap values.
+- Strings an import returns work on the C engine without a heap. Each
+  different text is kept once in a table of the engine, until the engine is
+  freed. The value has bits 63 and 31 set and the table index in the bits
+  below 31; a text equal to a model string gets that string's index instead.
+  `STR_EQ`, `%s` and import arguments accept both forms.

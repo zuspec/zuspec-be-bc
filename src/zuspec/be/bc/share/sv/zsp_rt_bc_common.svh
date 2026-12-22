@@ -170,6 +170,15 @@
       ret = 0;
     endtask
 
+    // A solve import (`req.name`, `req.args`) the engine calls while it
+    // constructs the component tree, answered as call_import's but by a
+    // function. 0: not served, and the construction fails naming it.
+    virtual function bit call_solve_import(zsp_rt_bc_req req,
+                                           output longint unsigned ret);
+      ret = 0;
+      return 0;
+    endfunction
+
     // A message()/error()/fatal() the engine formatted (`sev` as
     // zsp_rt_bc_if::message_next).
     virtual function void message(int sev, string text);
@@ -313,6 +322,15 @@
     protected zsp_rt_bc_listener   listeners[$];
     // The fatal the listeners heard (each is heard once).
     protected string               fatal_seen;
+    // Serves the solve imports construction calls; null: none are served.
+    protected zsp_rt_bc_platform_if ctor_plat;
+
+    // Have `plat` serve the solve imports the root calls while `new_obj`
+    // constructs it (call_solve_import). An engine that cannot call an
+    // import then ignores it.
+    function void construct_with(zsp_rt_bc_platform_if plat);
+      ctor_plat = plat;
+    endfunction
 
     // The interpreter, for messages: "pyvm", "the C engine".
     virtual function string impl();
