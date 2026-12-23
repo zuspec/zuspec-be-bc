@@ -110,6 +110,7 @@ class Session:
     def _make_vm(self, model):
         """A VM for ``model`` on the platform, and its solve cache."""
         from zuspec.be.bc.interp import NativeBlobBackend
+        from zuspec.be.bc.interp.host import calls_of
         from zuspec.be.bc.interp.solve_cache import SolveCache
         from zuspec.be.bc.interp.vm import VM
         from zuspec.be.bc.trace import MemorySink
@@ -120,6 +121,9 @@ class Session:
                 events=self.events, memory=self.memory,
                 import_provider=self.imports)
         vm.on_message = self.on_message
+        # a function started alongside a call (an interrupt handler) runs on
+        # this session's one tree too, not on a scenario's copy
+        calls_of(vm).share_tree = True
         if self.watch:
             vm.watch(self.watch)
         self._setup_vm(vm)
