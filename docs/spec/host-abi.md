@@ -675,6 +675,8 @@ several scenarios on one bench; these rules are ours.
   `call`, `call_obj`, `start_obj` and `notify`, so "inside" is known for the
   process that runs the handler, also after time passes. It is not known for
   a process the handler forks: read `get_context()` before the fork and pass it.
+  `zsp_rt_bc_ctxt::served()` (static) is the request the calling process serves,
+  of any engine, or null: pssvm's `get_context()` and `stim_id()` read it.
 - **A request carries the context** of the thread that made it, so a host
   can tell which scenario and executor an import or bus access belongs to.
 - **Access order** is kept per scenario and executor.
@@ -990,7 +992,7 @@ evidence and after its in-flight entry:
 The bench learns which run made a request from its `stim_id` (F2.8; pyvm's
 shim `req_str(h, "stim_id")`, SV `zsp_rt_bc_req.stim_id`, and
 `zsp_rt_bc_platform_if.stim_id`, set before each request is served, so the
-memory and import tasks can stamp it on their transaction). The C engine gives "" (M14).
+memory and import tasks can stamp it on their transaction), on both engines.
 `bench_failed()` counts those, and the SV runner fails a test when it grows.
 pyvm's shim (`Engine.report`) has it; so does the C engine
 (`zbrt_dpi_report`, `zbrt_dpi_bench_failed` behind its SV `report` and

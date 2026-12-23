@@ -544,6 +544,7 @@
     protected int              serving_h[process];
     protected int              serving_rid[process];
     protected longint unsigned serving_ctx[process];
+    protected static zsp_rt_bc_req served_req[process];   // of every engine
     // engine.progress() when this loop last looked, and the calls asleep
     // on `notified` (it is asked only while one is: a crossing per yield)
     protected longint     progress_seen = -1;
@@ -556,7 +557,16 @@
       plat   = platform;
     endfunction
 
-    // The context of the request the calling process serves; 0 outside.
+    // The request the calling process serves, whichever engine made it; null
+    // outside, and in a process the handler forked. Its `ctx` and `stim_id`
+    // stay the same however long the handler runs.
+    static function zsp_rt_bc_req served();
+      process self_p = process::self();
+      return served_req.exists(self_p) ? served_req[self_p] : null;
+    endfunction
+
+    // The context of the request of this engine the calling process serves; 0
+    // outside.
     function longint unsigned get_context();
       process self_p = process::self();
       return serving_ctx.exists(self_p) ? serving_ctx[self_p] : 0;
@@ -771,6 +781,7 @@
       serving_h[self_p]   = h;
       serving_rid[self_p] = r.req_id;
       serving_ctx[self_p] = r.ctx;
+      served_req[self_p]  = r;
       if (hd == null) begin
         plat.stim_id = r.stim_id;
         if (r.api == 0) access(r, v);
@@ -783,6 +794,7 @@
       serving_h.delete(self_p);
       serving_rid.delete(self_p);
       serving_ctx.delete(self_p);
+      served_req.delete(self_p);
       if (!n_done.exists(h)) return;
       engine.set_time(zsp_rt_bc_now_fs());
       foreach (r.rets[i]) void'(engine.set_ret(h, r.req_id, i, r.rets[i]));
