@@ -20,8 +20,7 @@ object. Their contents live in a heap; a slot holds a handle to them.
   every collection and string a component field holds, nested ones too, so a
   change in one scenario is seen by the function calls into it and by no
   other scenario. These objects are freed when the scenario and the last call
-  into it have ended. (The C engine shares one tree between its calls until
-  its scenarios overlap; there a field keeps its value across entry calls.)
+  into it have ended.
 - Object kinds:
 
 | Kind | Holds |

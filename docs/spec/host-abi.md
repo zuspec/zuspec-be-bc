@@ -114,10 +114,8 @@ void          pssvm_on_done(zbrt_call_t *h, pssvm_done_fn fn, void *ud);
   be-bc `Model.obj_layouts`) in `slots`, which the host owns and the call reads
   and writes (`LD_FIELD`/`ST_FIELD`, a solve's write-back) until `zbrt_call_end`.
   An action's call runs the `exec run_start` and `exec run_end` blocks around
-  it by itself ([Scenario lifecycle](#scenario-lifecycle)). Only the C engine
-  still has the reserved entry name `$run_end`, which runs the `run_end` blocks
-  once after the last action (nothing when the image has none or no action
-  ran); pyvm has no such entry.
+  it by itself ([Scenario lifecycle](#scenario-lifecycle)); neither engine has
+  an entry for them.
 - **`zbrt_run`** runs the call's threads until the call needs the host, then
   returns a status. It is the only call that executes instructions.
 - **`zbrt_complete`** answers outstanding request `req_id`. `data` is the read
@@ -303,7 +301,7 @@ on either.
 | `ZBRT_WAIT` `TIME` | 3 | nothing ready; a timer is the earliest wake (`delay` ticks) | waits `delay` ticks **or** for a completion or notify, whichever is first; `pssvm_set_time`; runs again |
 | `ZBRT_WAIT` `REQS` | 3 | nothing ready, no timer, requests outstanding | waits for a completion, runs again |
 | `ZBRT_WAIT` `EVENT` | 3 | nothing ready or outstanding; threads wait on the host (or on another call) | waits for something it will `zbrt_notify`, or for another call to run, then `zbrt_run` |
-| `ZBRT_WAIT` `TURN` | 3 | C engine only, until its scenarios overlap (pyvm never returns it): a traversal not started: another traversal is active, or queued before it ([Concurrent calls](#concurrent-calls)); nothing ran | waits for a traversal to end (DONE or ERROR), then `zbrt_run` |
+| `ZBRT_WAIT` `TURN` | 3 | never returned: scenarios overlap ([Concurrent calls](#concurrent-calls)). The value stays in `zbrt.h` until the SV run loop drops it | - |
 
 Value 2 (the old `IMPORT`) is unused.
 
@@ -450,7 +448,7 @@ signatures against the table.
 | `link(api, ctx, handler)`, `link_check()`, `handler(api, executor)`, `add_listener(l)` | [Linking](#linking), [Listeners](#listeners) | in `zsp_rt_bc_base` (SV) for both; `link_check` asks `missing_links` |
 | `step(budget)`, `pending()`, `next_time()` | [step and pending](#driving-every-call-step-and-pending) | refused |
 | `fatal()`, `progress()` | [Listeners](#listeners), [Concurrent calls](#concurrent-calls) | "" and -1 |
-| `call_inside(h, outer, rid)` | self-wait, C engine only: [below](#systemverilog-zsp_rt_bc_pkg) | refused |
+| `call_inside(h, outer, rid)` | nothing: [below](#systemverilog-zsp_rt_bc_pkg) | refused |
 
 (`release` is an SV keyword, hence `release_obj`; `new` is the
 constructor, hence `new_obj`.)
@@ -474,23 +472,17 @@ call's error; else they hear the fatal, once however many calls it ends
 fatal ends the simulation** (`$fatal(1, "PSSVM FATAL: ...")`); a listener
 replaces that default. pyvm's shim no longer prints the fatal itself.
 
-**Waking a waiting call.** A call waiting on EVENT (or TURN, which only
-the C engine returns) runs again when
-another call ends, when the testbench notifies, and when `progress()` has
+**Waking a waiting call.** A call waiting on EVENT runs again when another call ends, when the testbench notifies, and when `progress()` has
 moved since the run loop last looked: the run loop asks after every `run`,
 so a function call that puts on a channel and then blocks on an import
 wakes the traversal waiting in `get()` at the put, not at its own end.
 pyvm counts a run that ends parked on a request as progress (`VM.progress`).
 
-**Self-wait.** (For the C engine, whose traversals still queue. On pyvm the
-new scenario overlaps the one that waits for it, so there is no self-wait.)
-The run loop records the request each serving process is
-inside. A call started from that process (an import task calling
-`ctxt.call`) is named to the engine with `call_inside`, so a traversal that
-would queue behind the traversal whose request it serves ends in ERROR
-(`self-wait: ...`), as in the [sync loops](#concurrent-calls), instead of
-waiting for ever. A call started from a process the import task forked is
-not recognised.
+**`call_inside`.** The run loop still records the request each serving
+process is inside, and names a call started from that process (an import
+task calling `ctxt.call`) to the engine with `call_inside`. The engine does
+nothing with it: the new scenario overlaps the one that waits for it. The
+call goes when the SV run loop drops it.
 
 **The PSS face** (`pssvm_pkg`, pssc `share/sv`) imports
 `zsp_rt_bc_pkg`: `pssvm_report`/`pssvm_bench_fail` (to every engine
@@ -576,8 +568,8 @@ pyvm, and on the C engine through the same calls:
 (Ruled by the owner, 2026-12-23. This replaces "one traversal at a time" of
 2026-11-25. The engines take it up with ABI version 3; until then they
 behave as [Concurrent calls](#concurrent-calls) says, and where the two
-differ this section is the rule. pyvm already follows points 1 to 5; the C
-engine and the contexts below are still to come. LRM references are to PSS 3.1.)
+differ this section is the rule. Both engines already follow points 1 to 5;
+the contexts below are still to come. LRM references are to PSS 3.1.)
 
 1. **Construction** (`pssvm_new`, `zbrt_construct`) builds and initializes
    the component tree: register bases, probed configuration, handles into
@@ -648,8 +640,8 @@ several scenarios on one bench; these rules are ours.
 ## Concurrent calls
 
 (What the engines do today; [Scenario lifecycle](#scenario-lifecycle) is the
-rule. The bullets describe pyvm; the last one says where the C engine
-differs.)
+rule. Both engines do this; the last bullet says what only the C engine
+has.)
 
 - **Scenarios overlap.** A call on an action entry is a **traversal**, or
   scenario: the root activation, owning the pools, resources, claims, the
@@ -678,8 +670,7 @@ differs.)
   calling the handler, an exported function, which may make blocking
   imports while the scenario waits (pyvm `CallTable.start_function`,
   `HostCall.start_function`). There is no interrupt notification on pyvm:
-  `zbrt_notify` kind 1 (the old `ZBRT_N_IRQ`) is an error there. The C
-  engine still has `zbrt_set_irq` and kind 1 until it catches up.
+  `zbrt_notify` kind 1 (the old `ZBRT_N_IRQ`) is an error there.
 - **Calls interleave only at yields.** Calls are cooperative: what one call
   does between two of its yields is atomic with respect to the others. A
   call waiting on `EVENT` may be able to go on once another call on the same
@@ -704,16 +695,9 @@ differs.)
   that the first is waiting for, and the engine cannot see that link.
 - **PSS functions cannot traverse actions.** A host that wants a recovery
   scenario after an interrupt starts it itself, at any time.
-- **The C engine** still runs one traversal at a time, on one tree that
-  every call shares, so a component write lasts from one traversal to the
-  next. A second traversal queues: its `zbrt_run` returns `WAIT` `TURN` and
-  runs nothing until the active one ends (DONE, ERROR or `zbrt_call_end`);
-  they start in FIFO order of their first `zbrt_run`, and ending a queued
-  call drops it. One started from inside a request of the active traversal
-  ends in ERROR (`self-wait: ...`) when the host names the request
-  (`zbrt_call_inside`). `run_start` runs before the first traversal only,
-  `run_end` when the host calls `$run_end`. A function call runs on the
-  shared tree, whatever is live.
+- **The C engine** also has `zbrt_set_irq` and notification kind 1, which
+  runs the handler inside the scenario's own call. A notification goes to
+  the one live scenario ([Notify](#notify)).
 
 ## Objects
 
@@ -749,9 +733,7 @@ A host names what it calls by **handle**, not by path. Handles are
   action; `args` an exported action's parameters, which pin its fields);
   on a component, its function `method`. A traversal runs the `exec
   run_start` and `exec run_end` blocks around its action, on its own copy of
-  the tree. (C engine, until its scenarios overlap: `run_start` before the
-  first traversal after `new` only, and `method` `$run_end` on the root runs
-  the `run_end` blocks.) The call runs at its first
+  the tree. The call runs at its first
   `zbrt_run` or `pssvm_step`, as any.
 - **`pssvm_release(e, obj)`** frees a handle explicitly (no reference
   counts). Releasing the root frees every handle under it and the tree;
@@ -824,7 +806,7 @@ failures, in two severities:
 
 | Severity | When | The VM afterwards |
 |---|---|---|
-| error (`PSSVM_SEV_ERROR`) | a call ended in ERROR: an unsat solve, an import that failed, a PSS `error()`, a self-wait (C engine) | goes on; the next call runs normally |
+| error (`PSSVM_SEV_ERROR`) | a call ended in ERROR: an unsat solve, an import that failed, a PSS `error()` | goes on; the next call runs normally |
 | fatal (`PSSVM_SEV_FATAL`) | the VM cannot go on: a deadlock across calls, a construction that failed, an engine error marked fatal | refuses every later call, naming the fatal (`refused: the engine stopped on a fatal error: ...`), until `pssvm_new` builds a new tree |
 
 - **A fatal releases everything blocked.** Every other call, started
@@ -861,8 +843,7 @@ slice each, in the order the calls were made, round after round, until
 none can run or `budget` slices have run (0: no limit); a call's own
 `zbrt_run` is the same for one call. New requests a linked handler serves
 are handed to it then; the rest wait for `zbrt_take`. It returns the
-slices run. On the C engine a call queued for the traversal slot does
-not run before its turn.
+slices run.
 
 `pssvm_pending(e, &next_time)` says what is left across every call:
 `PSSVM_PEND_READY` (1) a call can run, `PSSVM_PEND_REQS` (2) requests are
@@ -903,19 +884,23 @@ the C engine](#python-host-for-the-c-engine-p43d)).
 ## Notify
 
 `zbrt_notify(e, kind, id, value)` tells the engine about a host event. It may be
-called at any time between engine calls, from any SV thread; it takes effect
-at the next `zbrt_run` of any call (an interrupt is taken between
-instructions).
+called at any time between engine calls, from any SV thread. It is for the
+one live scenario: it takes effect at the next `zbrt_run` of that scenario or
+of a function call into it (an interrupt is taken between instructions). With
+no scenario live it is for the next call run; with several it is refused
+(`ZBRT_E_STATE`, naming them), as a function call is.
 
 | `kind` | Meaning | pyvm today |
 |---|---|---|
-| `ZBRT_N_IRQ` (1) | C engine only, until it catches up: interrupt `id` raised; starts the image's interrupt handler as a thread of its own in the root component. pyvm has no such kind: an interrupt is a call of the handler ([Concurrent calls](#concurrent-calls)), and kind 1 is an error | pssc `Ctx.raise_irq(irq)` starts the handler as a function call |
+| `ZBRT_N_IRQ` (1) | C engine only: interrupt `id` raised; starts the image's interrupt handler as a thread of its own in the root component. pyvm has no such kind: an interrupt is a call of the handler ([Concurrent calls](#concurrent-calls)), and kind 1 is an error | pssc `Ctx.raise_irq(irq)` starts the handler as a function call |
 | `ZBRT_N_CHAN` (2) | put `value` on the host-fed channel `id` (its `EVENT` row; `zbrt_event_id`), masked to the channel's width | `HostCall.notify(2, id, value)` (a try_put on the channel) |
 
 On the C engine the interrupt handler is a function entry the host names
 once with `zbrt_set_irq(e, entry)`. The C engine queues notifications (at most
-`ZBRT_NOTES_MAX`, 64; more is `ZBRT_E_STATE`) and the first `zbrt_run` of
-any call takes them all: an IRQ starts one handler thread in that call. A kind
+`ZBRT_NOTES_MAX`, 64; more is `ZBRT_E_STATE`) and a call's `zbrt_run`
+takes all that are for it: an IRQ starts one handler thread in that call.
+Those for a scenario that no call has taken are dropped when the last call
+on its tree ends. A kind
 with no handler (an IRQ before `zbrt_set_irq`) ends that call in `ERROR`
 ("notify kind K has no handler"), as pyvm's `VMError` does. A `CHAN` id with
 no `EVENT` row is refused at `zbrt_notify` (`ZBRT_E_ARGS`); a put on a full
@@ -1017,7 +1002,7 @@ zuspec-rt-eng; the SV C variant reaches the same calls through `zbrt_dpi.c`
 | `REQS`, a user API | `ops_orch._op_import` → `vm.import_provider.call(fn_id, args)` | `zbrt_take` / `zbrt_complete`; `zbrt_set_host_apis` names the APIs the host serves |
 | `WAIT TIME` | `VM._drain` → `sched.next_timed()` (virtual `now`) | `zbrt_request` `on`=TIME + `delay`; time from `zbrt_set_clock` |
 | `WAIT EVENT` | `VM._drain` → `VMError("deadlock: ...")` | `on`=EVENT; `zbrt_notify` readies it, `zbrt_deadlock` names a deadlock |
-| `WAIT TURN` | none: scenarios overlap | `on`=TURN: a traversal queued behind the active one on its tree |
+| `WAIT TURN` | none: scenarios overlap | none: scenarios overlap |
 | `STOP` | the stub blocks the VM thread in `VM._run_frame_ev` (debug-stub.md) | `zbrt_stub.c` (`zbrt_dbg_*`); the DPI serves STOP itself |
 | `DONE` | `_drain` returns (`sched.has_work()` false) | `zbrt_run` returns DONE (`zbrt_done`) |
 | `zbrt_construct` | `VM.construct_components` | `zbrt_construct` |
@@ -1067,7 +1052,7 @@ with `zuspec.rt.eng.host`, in the same shape as pyvm's `HostCall`:
 | `VM(model, ...)` + `vm.root_frame(...)` | `Engine(lib, model.to_bytes())` (`zbrt_load`) + `.call(entry, args, seed=...)` |
 | `HostCall.run/take/complete(req_id)/fail(req_id)/result/end` | `NativeCall.run/take/complete(req_id)/fail(req_id)/result/end` (`zbrt_take`, `zbrt_complete(h, req_id, data, len)`) |
 | `run_sync(call)` | `run_sync(call, memory, import_provider)` |
-| `vm.cobj` | `Engine.comp_slots()` (`zbrt_comp_read`, interim until P4.4) |
+| `vm.cobj` | `Engine.comp_slots()` (`zbrt_comp_read`): the initial tree, which no scenario writes |
 
 A C call keeps several requests open at once (up to 32; each answer goes
 to the frame that asked), so a parallel branch blocked in an import does
@@ -1078,9 +1063,8 @@ after `WAIT` (`on` = REQS while every request is taken and unanswered) and
 queues it for `take`.
 
 Since the catch-up's Phase A (2026-12) the C engine serves every surface
-above as pyvm did then (overlapping scenarios are still to come:
-[Concurrent calls](#concurrent-calls)): catalog and hash queries, object trees, field pins,
-concurrent and queued calls, linked handlers, listeners, step/pending, run
+above as pyvm does: catalog and hash queries, object trees, field pins,
+overlapping scenarios ([Concurrent calls](#concurrent-calls)), linked handlers, listeners, step/pending, run
 start/end blocks, a second root candidate, address claims (transparent and
 contiguous) and bench reports that name the failing action. The parity
 work after it (2026-12) added messages (`zbrt_set_message`), interrupts

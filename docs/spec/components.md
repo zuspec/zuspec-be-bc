@@ -127,15 +127,12 @@ before anything runs (P1-D6).
 `ZBC_COMP_F_RUN_HOOKS` says the tree has `exec run_start` or `exec run_end`
 blocks. Coroutine `init_coro + 1` (`$run_start`) runs them top-down and
 `init_coro + 2` (`$run_end`) bottom-up; the VM drains `$run_start` before a
-root action's entry and `$run_end` after it (`VM.root_frame`). In a simulation
-(one run, many action calls on a shared tree, `VM.root_frame(cobj=, hooks=)`)
-`$run_start` runs before the first action only, and `$run_end` when the host
-calls the reserved entry `$run_end` ([host-abi.md](host-abi.md)). Both are always
+root action's entry and `$run_end` after it (`VM.root_frame`). Under a host,
+with many action calls, each does so on its own copy of the tree, inside the
+call ([host-abi.md](host-abi.md) "Scenario lifecycle"). Both are always
 written when the flag is set, even if one is empty. The native engine runs them
-around a one-shot run's root action (`zbc_run`) and refuses the flag with
-`ZBC_ERR_COMP_INIT` when either coroutine is missing; its handle host (`zbrt`)
-runs `$run_start` before a tree's first traversal and `$run_end` on the reserved
-entry, as the VM's simulation does.
+the same way, one-shot (`zbc_run`) and through its handle host (`zbrt`), and
+refuses the flag with `ZBC_ERR_COMP_INIT` when either coroutine is missing.
 
 A `YIELD` with `INSTR_F_SPIN` (a channel's blocking wait) runs as the
 oracle's: once every ready thread has come back to its SPIN yield with no
