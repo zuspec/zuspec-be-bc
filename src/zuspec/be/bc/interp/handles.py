@@ -274,7 +274,8 @@ class Handles:
                             f"arguments, not {len(args)}")
         frame = self.t.home.new_frame(model.coros[e.coro], seed=seed,
                                       obj=vm._new_obj(e.coro))
-        frame.cobj, scenario = self.t.function_tree(method)
+        frame.cobj, scenario = self.t.function_tree(
+            f"{o.type}::{method}" if e.comp_type is not None else method)
         vm.set_comp(frame, comp)
         frame.args = list(args)
         return HostCall(vm, frame, seed=seed, construct=False,
