@@ -567,7 +567,82 @@ pyvm, and on the C engine through the same calls:
 - `WAIT TIME` raced by a completion; `pssvm_set_time` backwards refused;
 - events, executor ids, `time_exp` once F5.4, F5.5, F5.7 land.
 
+## Scenario lifecycle
+
+(Ruled by the owner, 2026-12-23. This replaces "one traversal at a time" of
+2026-11-25. The engines take it up with ABI version 3; until then they
+behave as [Concurrent calls](#concurrent-calls) says, and where the two
+differ this section is the rule. LRM references are to PSS 3.1.)
+
+1. **Construction** (`pssvm_new`, `zbrt_construct`) builds and initializes
+   the component tree: register bases, probed configuration, handles into
+   the bench. The result is the **initial tree**. No action changes it.
+2. **A call on an action entry starts a scenario.** It has a private copy of
+   the initial tree and its own pools, resources, flow objects, solver
+   state, channels and executor contexts. Allocation is not considered
+   across scenarios (20.10.1 b, c).
+3. **`exec run_start`** blocks are the first thing the scenario runs, on its
+   own copy, before its first body.
+4. **The action runs.** Any number of scenarios may be live at once; none
+   waits for another, and none sees another's component writes.
+5. **`exec run_end`** blocks run after the scenario's last body. The copy is
+   freed when the action and every call into the scenario have ended.
+
+Scenarios run one after another follow the same rule, so each starts from
+the state construction left. There is no traversal queue, no `WAIT` `TURN`,
+no self-wait error, and no `$run_end` entry.
+
+- **Order of the run blocks** (20.1.2, 20.1.5.1.1): `run_start` by execution
+  unit, executor, then components top down; `run_end` in reverse. The LRM
+  runs them only for components with an action in the scenario. The engines
+  solve as they go and cannot know that in advance, so every component's
+  blocks run.
+- **What a scenario can change.** Component fields are immutable after
+  construction (9.1.4.1 e), except `mutable` ones, which solve-time code may
+  write (9.1.6). A legal model's private data is therefore its `mutable`
+  fields and its channels. The engines copy the whole tree.
+- **What scenarios still share** is outside the model: the device, its
+  memory and its interrupt lines. Two scenarios may pick the same DMA
+  channel. Exclusion takes one PSS `parallel`, or arbitration in the bench.
+- **One-time setup** belongs in construction or in the bench: a `run_start`
+  that resets the device does so for every scenario, also while another one
+  is running.
+
+### Contexts
+
+A **context** is an opaque, non-zero handle (a `chandle` in SV) for one
+executor in one scenario. `executor().get_context()` returns it in PSS
+(21.7.1.1.1); the model passes it to an import, and the host passes it back
+as the first argument of an exported function (D.5.8), which then runs on
+that scenario's tree and executor. Every model has at least a default
+executor, so a scenario always has a context. Handles are never reused.
+
+A `null` context means, in this order:
+
+| Called | Runs on |
+|---|---|
+| from inside an import or bus access | the context of the request being served, whatever else is running |
+| with one scenario running | that scenario, on its default executor |
+| with several running | nothing: an error that lists them |
+| with none running | a temporary copy of the initial tree, dropped when the call ends |
+
+A context whose scenario has ended is an error, never another scenario; the
+host can ask first whether one is live. The LRM covers neither `null` nor
+several scenarios on one bench; these rules are ours.
+
+- **An exported action takes no context:** starting it creates one.
+- **A request carries the context** of the thread that made it, so a host
+  can tell which scenario and executor an import or bus access belongs to.
+- **Access order** is kept per scenario and executor.
+- **Deadlock detection** covers a scenario and the calls into it. Another
+  scenario that can still run does not keep a dead one alive, and an error
+  in one scenario ends only that scenario and the calls into it.
+
 ## Concurrent calls
+
+(What the engines do up to ABI version 2. The rules on traversals, queuing
+and self-wait are superseded by [Scenario lifecycle](#scenario-lifecycle),
+2026-12-23.)
 
 (Ruled 2026-11-25; pssc `docs/design/pssvm-in-practice.md` §4.1. pyvm
 implements it; the C engine refuses what it does not, below.)
