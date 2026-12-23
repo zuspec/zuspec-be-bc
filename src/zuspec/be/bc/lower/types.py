@@ -37,6 +37,9 @@ class T:
     elem: Optional["T"] = None     # list/set: the element type; map: the value type (F6.10a)
     key: Optional["T"] = None      # map: the key type (F6.10b)
     reg_size: Optional[int] = None # compref to `reg_sized_c<SZ>`: SZ (any register that wide)
+    #: a chandle declared ``addr_handle_t``. The same type to the model; only
+    #: a host's typed API tells an address from an opaque handle.
+    addr: bool = dc.field(default=False, compare=False)
 
     @property
     def is_bool(self) -> bool:
@@ -60,6 +63,15 @@ class T:
             d["items"] = [list(i) for i in self.items]
             if self.kind == "enum" and self.name:
                 d["enum"] = self.name     # its type, for a host's typed API
+        return d
+
+    def api_descriptor(self) -> dict:
+        """:meth:`descriptor`, with what only a host's typed API needs:
+        ``"addr": True`` for an ``addr_handle_t``, which a plain ``chandle``
+        does not have."""
+        d = self.descriptor()
+        if self.addr:
+            d["addr"] = True
         return d
 
 
@@ -96,12 +108,15 @@ class StructT:
     def descriptor(self) -> dict:
         raise LoweringError(f"struct {self.name or ''} cannot be formatted by message()")
 
+    api_descriptor = descriptor
+
 
 BOOL = T(1, False, "bool")
 I32 = T(32, True)
 U64 = T(64, False)
 STRING = T(64, False, "string")
 CHANDLE = T(64, False, "chandle")
+ADDR_HANDLE = T(64, False, "chandle", addr=True)     # equal to CHANDLE
 #: a null component reference (F6.8b); kind "compref" values are instance numbers
 NULL_REF = 0xFFFFFFFF
 FLOAT32 = T(32, True, "float")
@@ -170,8 +185,10 @@ def from_datatype(dt) -> T:
         return T(32, False, "exec", name=getattr(dt, "name", None))
     if cn == "DataTypeChandle":
         # addr_handle_t (21.13.3): bc models only transparent address spaces,
-        # where a handle is its address (bc procedural gaps B-D6).
-        return CHANDLE
+        # where a handle is its address (bc procedural gaps B-D6). The front
+        # end names a chandle by the typedef it was declared with.
+        name = (getattr(dt, "name", None) or "").rpartition("::")[2]
+        return ADDR_HANDLE if name == "addr_handle_t" else CHANDLE
     if cn in ("DataTypeList", "DataTypeSet", "DataTypeMap"):
         # a heap handle (spec/heap.md; 0 = the empty collection); keys,
         # elements and values may be scalars, strings or collections,

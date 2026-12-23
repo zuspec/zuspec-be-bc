@@ -27,6 +27,30 @@ package zsp_rt_bc_pkg;
 
 `include "zsp_rt_bc_common.svh"
 
+  // A PSS chandle's value (a context, say) as an SV chandle, and back;
+  // 0 is null.
+  function automatic chandle zsp_rt_bc_to_handle(longint unsigned v);
+    PyGILState_STATE state;
+    PyObject o;
+    if (v == 0) return null;
+    state = PyGILState_Ensure();
+    o = PyLong_FromUnsignedLongLong(v);
+    zsp_rt_bc_to_handle = PyLong_AsVoidPtr(o);
+    Py_DecRef(o);
+    PyGILState_Release(state);
+  endfunction
+
+  function automatic longint unsigned zsp_rt_bc_from_handle(chandle h);
+    PyGILState_STATE state;
+    PyObject o;
+    if (h == null) return 0;
+    state = PyGILState_Ensure();
+    o = PyLong_FromVoidPtr(h);
+    zsp_rt_bc_from_handle = PyLong_AsUnsignedLongLongMask(o);
+    Py_DecRef(o);
+    PyGILState_Release(state);
+  endfunction
+
   interface class ZspRtBcPy_exp_if;
       pure virtual function int set_ret(
           input int h,

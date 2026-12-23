@@ -248,7 +248,9 @@ in the order the lowering made them.
   `{"params": [[name, descriptor], ...], "returns": descriptor | null}`. A struct
   parameter is one parameter per leaf, named by its path (`cfg.src`), in
   declaration order; the host puts them in the root frame's `args` (`LD_ARG`).
-  A descriptor is `{"kind", "width", "signed"}` plus `"items"` for an enum.
+  A descriptor is `{"kind", "width", "signed"}` plus `"items"` for an enum, and
+  `"addr": true` for a `chandle` declared `addr_handle_t`: the same value to the
+  model, but an address, not an opaque handle, in a host's typed API.
 - `qname` (StrId, 0 = none): an action's qualified type (`pkg::dev_c::write`).
 - `obj` (StrId, 0 = no object): an action's object layout, canonical JSON
   `[[name, descriptor], ...]` in slot order, a struct attribute one slot per leaf

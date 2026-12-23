@@ -407,6 +407,11 @@ reset), the engine interface `zsp_rt_bc_if`, the base class
 returns the engine (null, and why on stdout, on failure). There is no
 process-wide default engine: whoever loads one passes it on.
 
+Values cross the interface as 64-bit words, a context included, and SV has no
+cast between a word and a `chandle`. Each variant's package therefore has
+`zsp_rt_bc_to_handle(longint unsigned v)`, which returns the `chandle`, and
+`zsp_rt_bc_from_handle(chandle h)`, its inverse; 0 is null.
+
 **Load options** (`opts`, comma-separated `key=value`) carry what only one
 implementation understands; an implementation ignores an option it does not
 know and reports it (`PSSVM-WARNING: zsp_rt_bc::load: option 'k' is not

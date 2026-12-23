@@ -6459,13 +6459,13 @@ def lower_entry_function(symbol: str, lowerer):
     for pname, ann, _ in _params(fn, None):
         pt = value_type(ann, types)
         if isinstance(pt, StructT):
-            params += [(".".join((pname,) + path), lt.descriptor())
+            params += [(".".join((pname,) + path), lt.api_descriptor())
                        for path, lt in pt.leaves]
         else:
-            params.append((pname, pt.descriptor()))
+            params.append((pname, pt.api_descriptor()))
     ret = None
     if fn.returns is not None:
-        ret = value_type(fn.returns, types).descriptor()
+        ret = value_type(fn.returns, types).api_descriptor()
     ctx = CoroCtx.create(lowerer, [], coro_name=f"$entry:{symbol}")
     comp = CompCtx(type_q, 0, 0) if type_q is not None else None
     proc_state(ctx).comp_self = comp

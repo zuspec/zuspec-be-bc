@@ -391,7 +391,7 @@ def _field_desc(f):
     when the type has none."""
     from .types import from_datatype
     try:
-        d = from_datatype(f.datatype).descriptor() if f.datatype is not None else {}
+        d = from_datatype(f.datatype).api_descriptor() if f.datatype is not None else {}
     except LoweringError:
         d = {}
     if not d:

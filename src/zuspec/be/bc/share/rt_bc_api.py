@@ -124,6 +124,35 @@ def _decode_sv() -> List[str]:
     return out
 
 
+#: The pyvm variant's chandle converters. SV has no cast between a chandle
+#: and an integer; Python's ints convert to and from a pointer. The C variant
+#: (zuspec-rt-eng) has two DPI functions of the same names.
+_PY_HANDLES = '''
+// A PSS chandle's value (a context, say) as an SV chandle, and back;
+// 0 is null.
+function automatic chandle zsp_rt_bc_to_handle(longint unsigned v);
+  PyGILState_STATE state;
+  PyObject o;
+  if (v == 0) return null;
+  state = PyGILState_Ensure();
+  o = PyLong_FromUnsignedLongLong(v);
+  zsp_rt_bc_to_handle = PyLong_AsVoidPtr(o);
+  Py_DecRef(o);
+  PyGILState_Release(state);
+endfunction
+
+function automatic longint unsigned zsp_rt_bc_from_handle(chandle h);
+  PyGILState_STATE state;
+  PyObject o;
+  if (h == null) return 0;
+  state = PyGILState_Ensure();
+  o = PyLong_FromVoidPtr(h);
+  zsp_rt_bc_from_handle = PyLong_AsUnsignedLongLongMask(o);
+  Py_DecRef(o);
+  PyGILState_Release(state);
+endfunction
+'''
+
 #: the pyvm variant's own state and helpers (in class ``zsp_rt_bc``): what
 #: its methods bundle into one crossing (pssc pssvm-plan 8d)
 _PY_STATE = """\
@@ -790,6 +819,7 @@ def sv_py_variant(hif_api: str) -> str:
            "",
            '`include "zsp_rt_bc_common.svh"',
            ""]
+    out += _body(_PY_HANDLES.strip("\n"), "  ") + [""]
     out += ["  " + ln if ln else "" for ln in hif_api.rstrip("\n").split("\n")]
     out += ["",
             "  class zsp_rt_bc extends zsp_rt_bc_base;",
