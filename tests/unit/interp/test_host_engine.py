@@ -365,6 +365,50 @@ def test_step_moves_a_timer_only_when_the_host_clock_reaches_it():
     assert t.step() == 1 and c.status == DONE
 
 
+def test_a_timer_goes_on_waiting_while_other_calls_make_progress():
+    """A scenario with a thread on a timer and one that waits for ``y``: a
+    function call's progress runs the second on, and the timer waits for the
+    host's clock."""
+    m = _model()
+    n = len(m.coros)
+    m.coros += [
+        CoroDescriptor(name="Nap", code=[
+            Instr(Op.SPAWN, args=(n + 1,)), Instr(Op.SPAWN, args=(n + 2,)),
+            Instr(Op.JOIN), Instr(Op.RET)]),
+        CoroDescriptor(name="Nap$0", code=[Instr(Op.WAIT, imm=10)]
+                       + _import(CFG, 1, blocking=False) + [Instr(Op.RET)]),
+        CoroDescriptor(name="Nap$1", code=[
+            Instr(Op.LD_COMP, args=(0, 1)), Instr(Op.BRZ, args=(0, 5))]
+            + _import(CFG, 2, blocking=False) + [
+            Instr(Op.RET), Instr(Op.YIELD, flags=INSTR_F_SPIN),
+            Instr(Op.BR, args=(0,))]),
+        CoroDescriptor(name="C::irq", code=[
+            Instr(Op.CONST, args=(0,), imm=1), Instr(Op.ST_COMP, args=(0, 1)),
+            Instr(Op.RET)])]
+    m.entries["Nap"] = EntryPoint(coro=n, kind="action", qname="pss_top::Nap")
+    m.entries["C::irq"] = EntryPoint(coro=n + 3, kind="function", comp_type="C")
+    m.obj_layouts[n] = []
+    t = calls_of(_vm(m))
+    seen = []
+    t.link("q", lambda q: seen.append(q.args[0]) or 0)
+    root = t.new("C")
+    seen.clear()
+    t.set_time(0)
+    c = t.call(t.new("Nap", root))
+    assert t.step() == 1 and t.pending().next_time == 10
+    f = t.call(root, "irq")
+    t.step()
+    assert f.status == DONE and seen == [2]
+    assert not c.over and t.pending().next_time == 10
+    t.set_time(4)
+    t.call(root, "irq")
+    t.step()
+    assert not c.over and seen == [2] and t.pending().next_time == 10
+    t.set_time(10)
+    t.step()
+    assert c.status == DONE and seen == [2, 1]
+
+
 def test_on_done_on_a_call_already_over_runs_at_once():
     vm, t = _engine()
     c = t.call(t.new("C"), "get")

@@ -852,7 +852,9 @@ slices run.
 `PSSVM_PEND_READY` (1) a call can run, `PSSVM_PEND_REQS` (2) requests are
 outstanding (issued and not completed), `PSSVM_PEND_TIME` (4) a timer is
 set, the earliest in `next_time` (ticks). A call waiting on a timer runs
-once the host's clock (`pssvm_set_time`) reaches it. Nothing pending with
+once the host's clock (`pssvm_set_time`) reaches it; `pssvm_step` runs it
+earlier when another call made progress, which may free one of its other
+threads, but its timer goes on waiting. Nothing pending with
 calls live is for the host to break (a notify, a completion); if it has
 nothing, that is a deadlock, which pyvm's `run_calls` decides.
 

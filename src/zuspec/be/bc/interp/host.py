@@ -391,6 +391,15 @@ class HostCall:
         return (self._poke or bool(self._notes)
                 or self.vm.progress != self._idle_at)
 
+    def hold_time(self) -> None:
+        """Before a :meth:`run` for something another call did: a call
+        waiting on TIME may go on, but a timer not yet due keeps waiting."""
+        r = self._last
+        t = self.table
+        if (r is not None and r.status == WAIT and r.on == "TIME"
+                and not (t.now is not None and t.now >= self._due)):
+            self.set_time(max(t.home.now, self.sched.now, self._time or 0))
+
     def take(self) -> Optional[Request]:
         """The next new request, in issue order (None: none)."""
         return self._new.pop(0) if self._new else None
@@ -1215,6 +1224,7 @@ class CallTable:
                     return n
                 if c.over or not c.runnable():
                     continue
+                c.hold_time()
                 r = c.run()
                 n += 1
                 ran = True
@@ -1363,11 +1373,7 @@ class _Loop:
                 continue
             if not c.runnable():
                 continue
-            if (c._last is not None and c._last.status == WAIT
-                    and c._last.on == "TIME"):
-                # run on without moving time to its timer: something
-                # another call did may let it go on now
-                c.set_time(max(self.table.home.now, c.sched.now))
+            c.hold_time()
             ran = True
             self.ran(c, c.run(), reqs)
         return ran
