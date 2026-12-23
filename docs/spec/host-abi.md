@@ -440,9 +440,10 @@ signatures against the table.
 
 | Method | Host ABI | C variant |
 |---|---|---|
-| `call_start(entry, comp_path, args)`, `run`, `take`, `request`, `complete`, `set_ret`, `result`, `obj_field`, `call_end`, `notify`, `error` | [Calls](#calls), [Run status](#run-status-and-requests) | served |
+| `call_start(entry, comp_path, args, ctx = 0)`, `run`, `take`, `request`, `complete`, `set_ret`, `result`, `obj_field`, `call_end`, `notify`, `error` | [Calls](#calls), [Run status](#run-status-and-requests) | served |
 | `string_ret` | String results | refused (no heap) |
-| `new_obj(type, parent)` (`new`: `parent` 0 for the root), `sub(parent, path)`, `call_obj(obj, method, args)`, `release_obj(obj)`, `field(obj, name)` | [Objects](#objects) | refused |
+| `new_obj(type, parent)` (`new`: `parent` 0 for the root), `sub(parent, path)`, `call_obj(obj, method, args, ctx = 0)`, `release_obj(obj)`, `field(obj, name)` | [Objects](#objects) | refused |
+| `is_live(ctx)`, `serving(ctx)`; a request's `ctx` | Contexts | served |
 | `api_id(name)`, `missing_links(linked)` | [Linking](#linking) | refused |
 | `link(api, ctx, handler)`, `link_check()`, `handler(api, executor)`, `add_listener(l)` | [Linking](#linking), [Listeners](#listeners) | in `zsp_rt_bc_base` (SV) for both; `link_check` asks `missing_links` |
 | `step(budget)`, `pending()`, `next_time()` | [step and pending](#driving-every-call-step-and-pending) | refused |
@@ -652,8 +653,12 @@ several scenarios on one bench; these rules are ours.
   "Inside" is known for a handler linked with `zbrt_link`; a host that
   serves `zbrt_take`'s requests itself calls `zbrt_serving(e, req->ctx)`
   before and gives the value it returned back after, or passes the context.
-  `zbrt_notify` follows the same rules for a null context. The DPI layers
-  pass null for now.
+  `zbrt_notify` follows the same rules for a null context.
+- **In SV:** `zsp_rt_bc`'s `call_start` and `call_obj` take `ctx` last,
+  `zsp_rt_bc_req.ctx` is the request's, and `is_live(ctx)` and
+  `serving(ctx)` are those of the C engine, on both variants. A context from
+  before `fresh` stays dead. The SV run loop does not call `serving` yet, so
+  a null context inside a handler there follows the rule for outside.
 - **A request carries the context** of the thread that made it, so a host
   can tell which scenario and executor an import or bus access belongs to.
 - **Access order** is kept per scenario and executor.

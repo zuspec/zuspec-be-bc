@@ -5,7 +5,7 @@
 // (zsp_rt_bc_common.svh): what an engine method does when the
 // variant compiled does not serve it.
 
-    virtual function int call_start(string entry, string comp_path, longint unsigned args[$]);
+    virtual function int call_start(string entry, string comp_path, longint unsigned args[$], longint unsigned ctx = 0);
       refuse("call_start");
       return 0;
     endfunction
@@ -64,7 +64,7 @@
       refuse("sub");
       return 0;
     endfunction
-    virtual function int call_obj(int obj, string method, longint unsigned args[$]);
+    virtual function int call_obj(int obj, string method, longint unsigned args[$], longint unsigned ctx = 0);
       refuse("call_obj");
       return 0;
     endfunction
@@ -163,6 +163,14 @@
     virtual function int share_tree(int on);
       refuse("share_tree");
       return -1;
+    endfunction
+    virtual function int is_live(longint unsigned ctx);
+      refuse("is_live");
+      return 0;
+    endfunction
+    virtual function longint unsigned serving(longint unsigned ctx);
+      refuse("serving");
+      return 0;
     endfunction
     virtual function string message_next(output int sev);
       sev = 0;

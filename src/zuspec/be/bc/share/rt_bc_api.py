@@ -57,6 +57,8 @@ class M:
     refuse: Optional[str] = None
     value: Optional[str] = None
     py: Optional[str] = None
+    #: the last parameters an SV caller may leave out: they default to 0
+    optional: Tuple[str, ...] = ()
 
 
 def _p(*pairs: str) -> Tuple[Tuple[str, str], ...]:
@@ -90,6 +92,7 @@ REQ_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     ("delay", "u64", "req.delay    = {};"),
     ("reason", "str", "req.reason   = {};"),
     ("nret", "int", "req.nret     = {};"),
+    ("ctx", "u64", "req.ctx      = {};"),
 )
 
 _PY_AS = {"int": "int'(pyhdl_if::PyLong_AsLong({}))",
@@ -253,12 +256,16 @@ pyhdl_if::PyGILState_Release(gs);"""
 METHODS: List[M] = [
     # -- calls ------------------------------------------------------------ #
     M("call_start", "int", _p("string entry", "string comp_path",
-                              "longint unsigned args[$]"),
+                              "longint unsigned args[$]",
+                              "longint unsigned ctx"),
       "Start function or action `entry` (\"\" = the image's entry) on the "
-      "instance at `comp_path` (\"\" = the root) with `args`. A call handle "
-      "(> 0), or 0 (`error(0)` says why).",
-      refuse="0",
-      py="return py.call_start_at(entry, comp_path, args_tuple(args), t_arg());"),
+      "instance at `comp_path` (\"\" = the root) with `args`. A function runs "
+      "in the scenario and on the executor context `ctx` names (0: null, "
+      "see `serving`); an action takes none. A call handle (> 0), or 0 "
+      "(`error(0)` says why).",
+      refuse="0", optional=("ctx",),
+      py="return py.call_start_at(entry, comp_path, args_tuple(args), t_arg(), "
+         "ctx);"),
     M("run", "zsp_rt_bc_status_e", _p("int h"),
       "Run call `h` until the host is needed; its status.",
       refuse="ZSP_RT_BC_ERROR", py=_RUN_PY),
@@ -326,12 +333,14 @@ METHODS: List[M] = [
       "`parent`; 0 (`error(0)`) if none.",
       refuse="0"),
     M("call_obj", "int", _p("int obj", "string method",
-                            "longint unsigned args[$]"),
+                            "longint unsigned args[$]",
+                            "longint unsigned ctx"),
       "A call keyed by handle: the traversal of action object `obj` "
-      "(`method` \"\"), or function `method` of component `obj`. A call "
-      "handle (> 0), or 0 (`error(0)`).",
-      refuse="0",
-      py="return py.call_obj_at(obj, method, args_tuple(args), t_arg());"),
+      "(`method` \"\"), or function `method` of component `obj`, which "
+      "takes context `ctx` as `call_start` does. A call handle (> 0), or 0 "
+      "(`error(0)`).",
+      refuse="0", optional=("ctx",),
+      py="return py.call_obj_at(obj, method, args_tuple(args), t_arg(), ctx);"),
     M("release_obj", "int", _p("int obj"),
       "Free handle `obj` (the root's frees the tree). 0, or -1 "
       "(`error(0)`).",
@@ -476,6 +485,15 @@ METHODS: List[M] = [
       "counts every call's checks. Off (the default), each action has a "
       "private copy. Calls already started keep their tree. 0, or -1.",
       refuse="-1"),
+    M("is_live", "int", _p("longint unsigned ctx"),
+      "1 while context `ctx` (a request's `ctx`) can be called into; 0 once "
+      "its scenario has ended, for a null one and for what is no context.",
+      refuse="0"),
+    M("serving", "longint unsigned", _p("longint unsigned ctx"),
+      "From now on a null context means `ctx`, that of the request being "
+      "served (0: none). The one before, to give back afterwards: around "
+      "one call, with no time passing in between.",
+      refuse="0"),
     M("message_next", "string", _p("output int sev"),
       "print()/message()/error()/fatal() text the runs produced, oldest "
       "first; \"\" when none is left; `sev` 0 message, 1 error, 2 fatal, 3 "
@@ -559,11 +577,13 @@ TRANSPORT_EXTRA = [
      "self.e.load(path, opts)"),
     ("image_root", "string", _p("string path"), "self.e.image_root(path)"),
     ("call_start_at", "int", _p("string entry", "string comp_path",
-                                "pyhdl_if::PyObject args", "longint t_fs"),
-     "self.e.call_start_at(entry, comp_path, args, t_fs)"),
+                                "pyhdl_if::PyObject args", "longint t_fs",
+                                "longint unsigned ctx"),
+     "self.e.call_start_at(entry, comp_path, args, t_fs, ctx)"),
     ("call_obj_at", "int", _p("int obj", "string method",
-                              "pyhdl_if::PyObject args", "longint t_fs"),
-     "self.e.call_obj_at(obj, method, args, t_fs)"),
+                              "pyhdl_if::PyObject args", "longint t_fs",
+                              "longint unsigned ctx"),
+     "self.e.call_obj_at(obj, method, args, t_fs, ctx)"),
     ("run_all", "pyhdl_if::PyObject", _p("int h", "longint t_fs"),
      "self.e.run_all(h, t_fs)"),
     ("take", "int", _p("int h"), "self.e.take(h)"),
@@ -660,7 +680,8 @@ def _param(t: str, n: str) -> str:
 
 def signature(m: M) -> str:
     """``function <ret> <name>(<params>)``, as every declaration spells it."""
-    ps = ", ".join(_param(t, n) for t, n in m.params)
+    ps = ", ".join(_param(t, n) + (" = 0" if n in m.optional else "")
+                   for t, n in m.params)
     return f"function {m.ret} {m.name}({ps})"
 
 

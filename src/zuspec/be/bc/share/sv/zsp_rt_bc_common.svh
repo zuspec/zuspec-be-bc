@@ -64,6 +64,8 @@
     int                api;       // 0: memory access; else an import
     int                executor;  // index into the image's executors; -1: none
     int                thread;    // engine thread
+    longint unsigned   ctx;       // the context (scenario and executor) that
+                                  // made it: calls made for it name this one
     // memory access
     bit                write;
     longint unsigned   addr;

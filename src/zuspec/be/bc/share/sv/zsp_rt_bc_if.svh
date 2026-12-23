@@ -7,9 +7,11 @@
 
 interface class zsp_rt_bc_if;
   // Start function or action `entry` ("" = the image's entry) on the instance
-  // at `comp_path` ("" = the root) with `args`. A call handle (> 0), or 0
-  // (`error(0)` says why).
-  pure virtual function int call_start(string entry, string comp_path, longint unsigned args[$]);
+  // at `comp_path` ("" = the root) with `args`. A function runs in the
+  // scenario and on the executor context `ctx` names (0: null, see
+  // `serving`); an action takes none. A call handle (> 0), or 0 (`error(0)`
+  // says why).
+  pure virtual function int call_start(string entry, string comp_path, longint unsigned args[$], longint unsigned ctx = 0);
   // Run call `h` until the host is needed; its status.
   pure virtual function zsp_rt_bc_status_e run(int h);
   // The next request REQS reported (its req_id); -1 when none is left.
@@ -51,9 +53,9 @@ interface class zsp_rt_bc_if;
   // (`error(0)`) if none.
   pure virtual function int sub(int parent, string path);
   // A call keyed by handle: the traversal of action object `obj` (`method`
-  // ""), or function `method` of component `obj`. A call handle (> 0), or 0
-  // (`error(0)`).
-  pure virtual function int call_obj(int obj, string method, longint unsigned args[$]);
+  // ""), or function `method` of component `obj`, which takes context `ctx`
+  // as `call_start` does. A call handle (> 0), or 0 (`error(0)`).
+  pure virtual function int call_obj(int obj, string method, longint unsigned args[$], longint unsigned ctx = 0);
   // Free handle `obj` (the root's frees the tree). 0, or -1 (`error(0)`).
   pure virtual function int release_obj(int obj);
   // Field `name` of action object `obj` once no call on it runs; 0 and
@@ -152,6 +154,13 @@ interface class zsp_rt_bc_if;
   // every call's checks. Off (the default), each action has a private copy.
   // Calls already started keep their tree. 0, or -1.
   pure virtual function int share_tree(int on);
+  // 1 while context `ctx` (a request's `ctx`) can be called into; 0 once its
+  // scenario has ended, for a null one and for what is no context.
+  pure virtual function int is_live(longint unsigned ctx);
+  // From now on a null context means `ctx`, that of the request being served
+  // (0: none). The one before, to give back afterwards: around one call, with
+  // no time passing in between.
+  pure virtual function longint unsigned serving(longint unsigned ctx);
   // print()/message()/error()/fatal() text the runs produced, oldest first;
   // "" when none is left; `sev` 0 message, 1 error, 2 fatal, 3 runtime, 4
   // print. An engine that prints its own messages has none.

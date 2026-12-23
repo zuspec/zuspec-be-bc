@@ -862,6 +862,9 @@ class CallTable:
         #: (call, request, host thread) a handler is serving now, innermost
         #: last: a null context there is the request's (:meth:`function_tree`)
         self.serving: List[tuple] = []
+        #: the same for a host that serves ``take``'s requests in its own
+        #: loop: the context it says a null one means (0: none)
+        self.host_serving = 0
         #: the traversal whose root-frame state (``_TRAVERSAL_STATE``) the
         #: VM holds now (None: unknown; a call's construction clears it)
         self.owner: Optional[HostCall] = None
@@ -918,13 +921,13 @@ class CallTable:
         return bool(ctx) and bool(self._in_context(ctx))
 
     def _serving_ctx(self) -> int:
-        """The context of the request this host thread is serving (0:
-        none)."""
+        """The context of the request this host thread is serving, else the
+        one the host says it is serving (``host_serving``; 0: none)."""
         me = threading.get_ident()
         for _, q, thread in reversed(self.serving):
             if thread == me:
                 return q.ctx
-        return 0
+        return self.host_serving
 
     def function_tree(self, name: str, ctx: int = 0):
         """The tree function call ``name`` runs on, the call it belongs to

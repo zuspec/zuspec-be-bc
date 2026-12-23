@@ -99,6 +99,8 @@ package zsp_rt_bc_pkg;
       pure virtual function string string_at(input int idx);
       pure virtual function string api_check(input string spec);
       pure virtual function int share_tree(input int on);
+      pure virtual function int is_live(input longint unsigned ctx);
+      pure virtual function longint unsigned serving(input longint unsigned ctx);
       pure virtual function int message_level();
       pure virtual function string test_name(input int i);
       pure virtual function string test_expect(input int i);
@@ -128,14 +130,16 @@ package zsp_rt_bc_pkg;
           input string entry,
           input string comp_path,
           input pyhdl_if::PyObject args,
-          input longint t_fs
+          input longint t_fs,
+          input longint unsigned ctx
       );
 
       pure virtual function int call_obj_at(
           input int obj,
           input string method,
           input pyhdl_if::PyObject args,
-          input longint t_fs
+          input longint t_fs,
+          input longint unsigned ctx
       );
 
       pure virtual function pyhdl_if::PyObject run_all(
@@ -574,6 +578,28 @@ package zsp_rt_bc_pkg;
           pyhdl_if::PyGILState_Release(state);
           return __ret;
       endfunction
+      virtual function int is_live(input longint unsigned ctx);
+          pyhdl_if::PyObject __res;
+          int __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(1);
+          void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyLong_FromUnsignedLongLong(ctx)));
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "is_live", __args);
+          __ret = int'(pyhdl_if::PyLong_AsLong(__res));
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function longint unsigned serving(input longint unsigned ctx);
+          pyhdl_if::PyObject __res;
+          longint unsigned __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(1);
+          void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyLong_FromUnsignedLongLong(ctx)));
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "serving", __args);
+          __ret = 64'(pyhdl_if::PyLong_AsLong(__res));
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
       virtual function int message_level();
           pyhdl_if::PyObject __res;
           int __ret;
@@ -716,29 +742,31 @@ package zsp_rt_bc_pkg;
           pyhdl_if::PyGILState_Release(state);
           return __ret;
       endfunction
-      virtual function int call_start_at(input string entry, input string comp_path, input pyhdl_if::PyObject args, input longint t_fs);
+      virtual function int call_start_at(input string entry, input string comp_path, input pyhdl_if::PyObject args, input longint t_fs, input longint unsigned ctx);
           pyhdl_if::PyObject __res;
           int __ret;
           pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
-          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(4);
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(5);
           void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyUnicode_FromString(entry)));
           void'(pyhdl_if::PyTuple_SetItem(__args, 1, pyhdl_if::PyUnicode_FromString(comp_path)));
           void'(pyhdl_if::PyTuple_SetItem(__args, 2, (args==null)?pyhdl_if::None:args));
           void'(pyhdl_if::PyTuple_SetItem(__args, 3, pyhdl_if::PyLong_FromLong(t_fs)));
+          void'(pyhdl_if::PyTuple_SetItem(__args, 4, pyhdl_if::PyLong_FromUnsignedLongLong(ctx)));
           __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "call_start_at", __args);
           __ret = int'(pyhdl_if::PyLong_AsLong(__res));
           pyhdl_if::PyGILState_Release(state);
           return __ret;
       endfunction
-      virtual function int call_obj_at(input int obj, input string method, input pyhdl_if::PyObject args, input longint t_fs);
+      virtual function int call_obj_at(input int obj, input string method, input pyhdl_if::PyObject args, input longint t_fs, input longint unsigned ctx);
           pyhdl_if::PyObject __res;
           int __ret;
           pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
-          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(4);
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(5);
           void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyLong_FromLong(longint'(obj))));
           void'(pyhdl_if::PyTuple_SetItem(__args, 1, pyhdl_if::PyUnicode_FromString(method)));
           void'(pyhdl_if::PyTuple_SetItem(__args, 2, (args==null)?pyhdl_if::None:args));
           void'(pyhdl_if::PyTuple_SetItem(__args, 3, pyhdl_if::PyLong_FromLong(t_fs)));
+          void'(pyhdl_if::PyTuple_SetItem(__args, 4, pyhdl_if::PyLong_FromUnsignedLongLong(ctx)));
           __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "call_obj_at", __args);
           __ret = int'(pyhdl_if::PyLong_AsLong(__res));
           pyhdl_if::PyGILState_Release(state);
@@ -1182,16 +1210,17 @@ package zsp_rt_bc_pkg;
       req.delay    = pyhdl_if::PyLong_AsUnsignedLongLongMask(pyhdl_if::PyTuple_GetItem(t, off + 14));
       req.reason   = pyhdl_if::PyUnicode_AsUTF8(pyhdl_if::PyTuple_GetItem(t, off + 15));
       req.nret     = int'(pyhdl_if::PyLong_AsLong(pyhdl_if::PyTuple_GetItem(t, off + 16)));
+      req.ctx      = pyhdl_if::PyLong_AsUnsignedLongLongMask(pyhdl_if::PyTuple_GetItem(t, off + 17));
       req.args.delete();
       n = pyhdl_if::PyTuple_Size(t);
-      for (longint unsigned i = off + 17; i < n; i++)
+      for (longint unsigned i = off + 18; i < n; i++)
         req.args.push_back(pyhdl_if::PyLong_AsUnsignedLongLongMask(pyhdl_if::PyTuple_GetItem(t, i)));
       req.rets.delete();
       req.ret_s.delete();
     endfunction
 
-    virtual function int call_start(string entry, string comp_path, longint unsigned args[$]);
-      return py.call_start_at(entry, comp_path, args_tuple(args), t_arg());
+    virtual function int call_start(string entry, string comp_path, longint unsigned args[$], longint unsigned ctx = 0);
+      return py.call_start_at(entry, comp_path, args_tuple(args), t_arg(), ctx);
     endfunction
 
     virtual function zsp_rt_bc_status_e run(int h);
@@ -1311,8 +1340,8 @@ package zsp_rt_bc_pkg;
       return py.sub(parent, path);
     endfunction
 
-    virtual function int call_obj(int obj, string method, longint unsigned args[$]);
-      return py.call_obj_at(obj, method, args_tuple(args), t_arg());
+    virtual function int call_obj(int obj, string method, longint unsigned args[$], longint unsigned ctx = 0);
+      return py.call_obj_at(obj, method, args_tuple(args), t_arg(), ctx);
     endfunction
 
     virtual function int release_obj(int obj);
@@ -1450,6 +1479,16 @@ package zsp_rt_bc_pkg;
     virtual function int share_tree(int on);
       sync();
       return py.share_tree(on);
+    endfunction
+
+    virtual function int is_live(longint unsigned ctx);
+      sync();
+      return py.is_live(ctx);
+    endfunction
+
+    virtual function longint unsigned serving(longint unsigned ctx);
+      sync();
+      return py.serving(ctx);
     endfunction
 
     virtual function string message_next(output int sev);

@@ -139,6 +139,8 @@ class Engine:
         self.now_fs = 0
         #: every call runs on the initial tree (``share_tree``)
         self.shared = False
+        #: the CallTable ``_table`` gave last
+        self._last_table = None
         #: bench reports with verdict fail so far (``bench_failed``)
         self.n_bench_fail = 0
         #: the fatal the VM stopped on, located ("": none; ``fatal``)
@@ -543,7 +545,8 @@ class Engine:
         return int(getattr(r, field) or 0)
 
     def req_u64(self, h: int, rid: int, field: str) -> int:
-        """addr, data or delay."""
+        """addr, data, delay or ctx (the context of the thread that made
+        it)."""
         return _s64(getattr(self._req(h, rid), field))
 
     def req_str(self, h: int, rid: int, field: str) -> str:
@@ -591,21 +594,21 @@ class Engine:
         return self.complete(h, rid, data)
 
     def call_start_at(self, entry: str, comp_path: str, args: tuple,
-                      t_fs: int) -> int:
+                      t_fs: int, ctx: int = 0) -> int:
         """``call_start`` with its arguments and the time (t_fs < 0:
         unchanged) in one crossing."""
         if t_fs >= 0:
             self.set_time(t_fs)
         self.args = [_u64(a) for a in args]
-        return self.call_start(entry, comp_path)
+        return self.call_start(entry, comp_path, ctx)
 
     def call_obj_at(self, obj: int, method: str, args: tuple,
-                    t_fs: int) -> int:
+                    t_fs: int, ctx: int = 0) -> int:
         """``call_obj`` with its arguments and the time in one crossing."""
         if t_fs >= 0:
             self.set_time(t_fs)
         self.args = [_u64(a) for a in args]
-        return self.call_obj(obj, method)
+        return self.call_obj(obj, method, ctx)
 
     def req_nargs(self, h: int, rid: int) -> int:
         return len(self._req(h, rid).args)
@@ -705,13 +708,15 @@ class Engine:
 
     def notify(self, kind: int, id: int, value: int) -> int:
         """A host event for the next run. A channel put (``N_CHAN`` 2) goes
-        to one call (the oldest; with none, the next one started), as the C
-        engine's notification queue takes it once; -1: no such channel."""
+        to one call (the oldest, of the scenario being served if there is
+        one; with none, the next one started), as the C engine's
+        notification queue takes it once; -1: no such channel."""
         if kind == 2:
             if not 0 <= id < len(getattr(self.session.model, "events", None) or []):
                 return -1
+            cid = self._table().host_serving >> 32
             for call in self.calls.values():
-                if hasattr(call, "notify"):
+                if hasattr(call, "notify") and (not cid or call.owner.id == cid):
                     call.notify(kind, id, _u64(value))
                     return 0
             self.chan_notes.append((kind, id, _u64(value)))
@@ -777,7 +782,12 @@ class Engine:
         t = calls_of(s.vm)
         if self._listener not in t.listeners:
             t.add_listener(self._listener)
-        t.share_tree = self.shared       # each construction has a new table
+        old = self._last_table
+        if t is not old:                 # each construction has a new table
+            if old is not None:          # its contexts stay dead: no id again
+                t.next_call = max(t.next_call, old.next_call)
+            self._last_table = t
+        t.share_tree = self.shared
         return t
 
     def new_obj(self, type_name: str, parent: int) -> int:
@@ -823,13 +833,15 @@ class Engine:
             self._fail(0, e)
             return 0
 
-    def call_obj(self, obj: int, method: str = "") -> int:
-        """A call keyed by handle, with the pushed args: a call handle, or
-        0 (``error(0)``)."""
+    def call_obj(self, obj: int, method: str = "", ctx: int = 0) -> int:
+        """A call keyed by handle, with the pushed args, a function's in the
+        scenario and on the executor context ``ctx`` names (0: null): a call
+        handle, or 0 (``error(0)``)."""
         args, self.args = self.args, []
         try:
             call = self._table().call(obj, method, args,
-                                      seed=self.obj_seeds.get(obj, self.session.seed))
+                                      seed=self.obj_seeds.get(obj, self.session.seed),
+                                      ctx=_u64(ctx))
         except Exception as e:
             self._fail(0, e)
             return 0
@@ -1066,6 +1078,26 @@ class Engine:
         which reads what its calls wrote. It outlives ``fresh``. 0."""
         self.shared = bool(on)
         return 0
+
+    def is_live(self, ctx: int) -> int:
+        """1 while context ``ctx`` can be called into (0: null, its scenario
+        has ended, or no context)."""
+        try:
+            return int(self._table().is_live(_u64(ctx)))
+        except Exception as e:
+            self._fail(0, e)
+            return 0
+
+    def serving(self, ctx: int) -> int:
+        """From now on a null context means ``ctx``, the context of the
+        request the host serves (0: none). The one before."""
+        try:
+            t = self._table()
+            prev, t.host_serving = t.host_serving, _u64(ctx)
+            return _s64(prev)
+        except Exception as e:
+            self._fail(0, e)
+            return 0
 
     # -- tests ------------------------------------------------------------- #
 

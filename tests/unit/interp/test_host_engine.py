@@ -795,3 +795,49 @@ def test_the_shim_passes_a_context_on():
     assert h and eng.calls[h].scenario is b
     assert eng.call_start("W", "", b.context()) == 0
     assert "takes none" in eng.error(0)
+
+
+def _shim(vm):
+    from zuspec.be.bc.share.py import pssvm_dpi_shim as shim
+    eng = shim.Engine()
+    inst = ns(id=0, type_qname="C")
+    eng.session = ns(vm=vm, model=vm.model, seed=0, instance=lambda p: inst)
+    return eng
+
+
+def test_a_context_from_before_a_rebuild_stays_dead():
+    vm, t, root, _ = _scenarios()
+    eng = _shim(vm)
+    old = eng.calls[eng.call_obj(t.new("W", root))].context()
+    assert eng.is_live(old) == 1
+    vm2, t2, root2, _ = _scenarios()       # what ``fresh`` leaves: a new VM
+    eng.session = _shim(vm2).session
+    new = eng.calls[eng.call_obj(t2.new("W", root2))].context()
+    assert eng.is_live(new) == 1 and new != old
+    assert eng.is_live(old) == 0
+    assert eng.call_start("C::bump", "", old) == 0 and "has ended" in eng.error(0)
+
+
+def test_the_shim_serves_a_request_in_its_context():
+    """A host that answers ``take``'s requests itself says which it serves:
+    a null context means that one, on both kinds of call."""
+    vm, t, root, _ = _scenarios()
+    eng = _shim(vm)
+    h1, h2 = (eng.call_obj(t.new("W", root)) for _ in range(2))
+    a, b = eng.calls[h1], eng.calls[h2]
+    assert eng.call_obj(root, "bump") == 0 and "null context" in eng.error(0)
+    h = eng.call_obj(root, "bump", b.context())
+    assert h and eng.calls[h].scenario is b
+    eng.run(h1)
+    ctx = eng.req_u64(h1, eng.take(h1), "ctx")
+    assert ctx and ctx == a.context()
+    assert eng.serving(ctx) == 0
+    assert eng.calls[eng.call_start("C::bump")].scenario is a
+    assert eng.calls[eng.call_obj(root, "bump")].scenario is a
+    assert eng.call_obj(root, "bump", 77 << 32) == 0
+    assert "is not a context" in eng.error(0)
+    w = eng.call_obj(t.new("W", root))      # an action: a scenario of its own
+    assert w and eng.calls[w].scenario is None
+    assert eng.serving(0) == ctx
+    assert eng.call_start("C::bump") == 0 and "null context" in eng.error(0)
+    assert eng.is_live(ctx) == 1 and eng.is_live(0) == 0
