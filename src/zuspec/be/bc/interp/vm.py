@@ -128,6 +128,9 @@ class VM:
         #: check ledger: ``skip_when_dropped``)
         self.drop_calls = set()
         self._seed_keys = None
+        #: the component tree: the one construction built (no action changes
+        #: it), or, while a call runs, that call's (host.CallTable.tree)
+        self.cobj = None
         #: an exported action's arguments (``root_frame``'s ``args``), as
         #: bounds that pin each parameter's field: {object slot: (v, v)}
         #: (by slot: a loaded image's solve problems do not name variables)
@@ -415,10 +418,9 @@ class VM:
         one per entry parameter (or none: they are solved as usual): each pins the field it names in every solve
         (``arg_bounds``), and the frame becomes the entry (``set_entry``).
         *cobj*: the component tree to run in (None: a new one, constructed
-        when the frame runs). *hooks*: which of the tree's ``exec run_start``
-        / ``run_end`` blocks run around a root action: True both, "start"
-        or "end" that one, False none (a simulation runs them once per
-        run, not once per action, F2.5). *pins*: a host's field overrides,
+        when the frame runs, which becomes the VM's). *hooks*: which of the
+        tree's ``exec run_start`` / ``run_end`` blocks run around a root
+        action: True both, "start" or "end" that one, False none. *pins*: a host's field overrides,
         ``{slot: (value, (width, signed))}``, pinned like *args* (a slot
         both name is refused). *comp*: the instance the root action runs in
         (its one candidate's; with several, *pins* holds its ``comp``
@@ -450,7 +452,9 @@ class VM:
         frame.dropped = frame.stim in self.drop
         comps = getattr(self.model, "components", None)
         if comps is not None:
-            frame.cobj = self.cobj = cobj if cobj is not None else comps.new_obj()
+            if cobj is None:
+                cobj = self.cobj = comps.new_obj()
+            frame.cobj = cobj
             self._seed = seed
         if table is not None:
             from .activation import Activation
@@ -520,13 +524,13 @@ class VM:
                 return e.kind == "action"
         return not getattr(self.model.coros[coro_index], "fn_qname", None)
 
-    def _run_hook(self, coro_index: int) -> None:
+    def _run_hook(self, coro_index: int, cobj: Obj) -> None:
         """Run component-tree coroutine ``$run_start`` or ``$run_end`` to
-        completion in instance 0, as construction does, but with the host:
+        completion in instance 0 of tree *cobj*, as construction does, but with the host:
         its blocks may access memory and call imports."""
         frame = self.sched.new_frame(self.model.coros[coro_index],
                                      seed=getattr(self, "_seed", 0))
-        frame.cobj = self.cobj
+        frame.cobj = cobj
         self.set_comp(frame, 0)
         self._drain_one(frame)
         if not frame.done:
@@ -945,10 +949,10 @@ class VM:
         hooks, root.run_hooks = root.run_hooks, False
         comps = self.model.components
         if hooks != "end":
-            self._run_hook(comps.run_start_coro)
+            self._run_hook(comps.run_start_coro, root.cobj)
         self._drain_one(root)
         if root.done and hooks != "start":
-            self._run_hook(comps.run_end_coro)
+            self._run_hook(comps.run_end_coro, root.cobj)
 
     def _drain_one(self, root: Frame) -> None:
         """Run to quiescence. ``stuck`` counts the runs in a row that ended

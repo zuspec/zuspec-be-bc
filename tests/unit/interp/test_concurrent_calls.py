@@ -1,17 +1,16 @@
-"""Concurrent calls on one VM (docs/spec/host-abi.md "Concurrent calls";
-pssc pssvm-plan step 5): one traversal at a time, later ones queued in FIFO
-order; exported function calls alongside it and each other; an interrupt
-is a function call, which may make blocking imports while the traversal
-waits; a deadlock is found across calls; a traversal started inside the
-active one's request is a self-wait, not a hang.
+"""Concurrent calls on one VM (docs/spec/host-abi.md "Scenario lifecycle",
+"Concurrent calls"): traversals overlap; exported function calls run
+alongside them and each other; an interrupt is a function call, which may
+make blocking imports while the traversal waits; a deadlock is found across
+calls; a traversal started inside another one's request runs to its end.
 """
 from types import SimpleNamespace
 
 import pytest
 
 from zuspec.be.bc.interp.extern import Memory, RecordingImportProvider
-from zuspec.be.bc.interp.host import (DONE, ERROR, REQS, WAIT, HostCall,
-                                      calls_of, run_calls, run_sync)
+from zuspec.be.bc.interp.host import (DONE, ERROR, REQS, HostCall, calls_of,
+                                      run_calls, run_sync)
 from zuspec.be.bc.interp.ops_proc import VMError
 from zuspec.be.bc.interp.vm import VM
 from zuspec.be.bc.model import (BUILTIN_READ, BUILTIN_WRITE, INSTR_F_BLOCKING,
@@ -70,62 +69,82 @@ def _take_all(call):
     return out
 
 
-# -- one traversal slot, FIFO queue ---------------------------------------- #
+# -- traversals overlap ------------------------------------------------- #
 
 def _three_writers():
     return _model(*[(f"A{k}", _write(0x100 + 4 * k, k + 1) + [Instr(Op.RET)])
                     for k in range(3)])
 
 
-def test_a_second_traversal_waits_for_its_turn_in_fifo_order():
+def test_traversals_overlap():
     vm = VM(_three_writers(), out=lambda l: None)
     a, b, c = (_traversal(vm, k) for k in range(3))
     assert all(x.traversal for x in (a, b, c))
-    assert a.run().status == REQS                     # a holds the slot
-    (wa,) = _take_all(a)
-    for x in (c, b):                                  # c asks first: c, then b
-        r = x.run()
-        assert (r.status, r.on) == (WAIT, "TURN")
-    t = calls_of(vm)
-    assert t.active is a and list(t.queue) == [c, b]
-    assert b.run().on == "TURN"                       # nothing changed
+    # each starts at its first run, whatever else is live
+    assert [x.run().status for x in (a, c, b)] == [REQS] * 3
+    (wa,), (wc,), (wb,) = (_take_all(x) for x in (a, c, b))
+    assert (wa.addr, wb.addr, wc.addr) == (0x100, 0x104, 0x108)
+    assert calls_of(vm).live == [a, c, b]
+    b.complete(wb.req_id)                             # and ends in any order
+    assert b.run().status == DONE
+    c.end()
     a.complete(wa.req_id)
-    assert a.run().status == DONE and t.active is None
-    assert b.run().on == "TURN"                       # c is first in the queue
-    assert c.run().status == REQS and t.active is c
-    _, = _take_all(c)
-    assert b.run().on == "TURN"
-    c.end()                                           # an end frees it too
-    assert b.run().status == REQS and t.active is b
+    assert a.run().status == DONE
+    assert calls_of(vm).live == [] and calls_of(vm).calls == []
 
 
-def test_run_calls_runs_queued_traversals_one_after_another():
-    mem = Memory()
-    vm = VM(_three_writers(), memory=mem, out=lambda l: None)
-    calls = [_traversal(vm, k) for k in range(3)]
-    assert [r.status for r in run_calls(calls)] == [DONE] * 3
-    assert [(a, v) for _, a, _, v in mem.log] == [
-        (0x100, 1), (0x104, 2), (0x108, 3)]
-    assert calls_of(vm).live == [] and calls_of(vm).active is None
+def test_run_calls_overlaps_traversals():
+    log = []
+
+    def ext(args):
+        log.append(args[0])
+        return 0
+
+    m = _model(*[(f"A{k}", _import(0, 10 * k) + _import(0, 10 * k + 1)
+                  + [Instr(Op.RET)]) for k in (1, 2)])
+    vm = VM(m, out=lambda l: None,
+            import_provider=RecordingImportProvider({0: ext}))
+    rs = run_calls([_traversal(vm, 0), _traversal(vm, 1)])
+    assert [r.status for r in rs] == [DONE] * 2
+    assert log == [10, 20, 11, 21]                    # not 10, 11, 20, 21
+    assert calls_of(vm).live == [] and calls_of(vm).running == []
 
 
-def test_a_queued_traversal_keeps_its_own_pins():
-    # VM.root_frame sets the entry's pins on the VM; the queued call's root
-    # frame must not replace the active one's while it runs
+def test_overlapping_traversals_keep_their_own_pins_across_a_yield():
+    # VM.root_frame sets the entry's pins and seed on the VM: neither the
+    # making nor the running of another traversal may change a live one's
     seen = []
 
-    class _Mem(Memory):
-        def write(self, addr, size, value):
-            seen.append((addr, dict(vm.arg_bounds)))
-            super().write(addr, size, value)
+    def ext(q):                                       # on the call's thread
+        seen.append((q.args[0], dict(vm.arg_bounds), vm._seed))
+        if q.args[0] == 10:
+            made.append(_traversal(vm, 1))            # made inside a running call
+            assert vm.arg_bounds == {0: (5, 5)} and vm.host is a
+            vm.arg_bounds = {0: (6, 6)}               # its state may change
+        return 0
 
-    vm = VM(_three_writers(), memory=_Mem(), out=lambda l: None)
-    a = HostCall(vm, vm.root_frame(0, 0))
+    made = []
+    m = _model(*[(f"A{k}", _import(2, 10 * k, blocking=False) + _import(0, 0)
+                  + _import(2, 10 * k + 1, blocking=False) + [Instr(Op.RET)])
+                 for k in (1, 2)])
+    m.imports["cfg"] = {"fn_id": 2, "blocking": False, "api": 17}
+    m.apis = [{"id": 17, "name": "q", "kind": "user"}]
+    vm = VM(m, out=lambda l: None)
+    calls_of(vm).link("q", ext)
+    a = _traversal(vm, 0)
     a._state["arg_bounds"] = {0: (5, 5)}              # as an exported arg would
+    a._state["_seed"] = 3
     b = _traversal(vm, 1)                             # resets vm.arg_bounds
+    b._state["_seed"] = 4
     assert vm.arg_bounds == {}
-    run_calls([a, b])
-    assert seen == [(0x100, {0: (5, 5)}), (0x104, {})]
+    for x in (a, b):
+        assert x.run().status == REQS
+    for x in (a, b):
+        x.complete(x.take().req_id, 0)
+        assert x.run().status == DONE
+    assert seen == [(10, {0: (5, 5)}, 3), (20, {}, 4),
+                    (11, {0: (6, 6)}, 3), (21, {}, 4)]
+    made[0].end()
 
 
 # -- function calls alongside ------------------------------------------- #
@@ -238,15 +257,15 @@ def test_a_deadlock_across_calls_ends_every_call_with_a_message():
     calls_of(vm).add_listener(SimpleNamespace(on_fatal=fatals.append))
     t = _traversal(vm, 0)
     w = calls_of(vm).start_function("w")
-    t2 = _traversal(vm, 3)                            # queued behind t
+    t2 = _traversal(vm, 3)                            # finishes: no part of it
     rs = run_calls([t, w, t2])
-    assert [r.status for r in rs] == [ERROR] * 3
+    assert [r.status for r in rs] == [ERROR, ERROR, DONE]
     assert len(fatals) == 1 and fatals[0].msg == rs[0].error["message"]
     msg = rs[0].error["message"]
     assert msg.startswith("deadlock:") and rs[1].error["message"] == msg
-    assert "T (waits on an event)" in msg and "w (waits on an event)" in msg
-    assert "T2 (queued behind traversal T)" in msg
-    assert calls_of(vm).live == [] and calls_of(vm).active is None
+    assert "T (waits on an event), w (waits on an event)" in msg
+    assert "T2" not in msg
+    assert calls_of(vm).live == [] and calls_of(vm).calls == []
     assert vm.host is None
 
 
@@ -258,25 +277,24 @@ def test_run_sync_reports_a_deadlock_across_calls():
     assert calls_of(vm).live == []
 
 
-def test_a_traversal_started_inside_the_active_ones_request_is_a_self_wait():
-    seen = []
+def test_a_traversal_started_inside_anothers_request_runs_to_its_end():
+    depth = []
 
     def wait_done(args):
-        t2 = _traversal(vm, 0)
-        r = t2.run()                                  # by hand: ERROR at once
-        seen.append((r.status, r.error["message"]))
-        run_sync(_traversal(vm, 0))                   # raises: the same
+        depth.append(len(calls_of(vm).live))
+        if len(depth) == 1:
+            seen.append(run_sync(_traversal(vm, 0)))
+            mem.write(0x200, 4, 8)
         return 0
 
-    vm = VM(_irq_model(), memory=Memory(), out=lambda l: None,
+    seen, mem = [], Memory()
+    mem.write(0x200, 4, 7)
+    vm = VM(_irq_model(), memory=mem, out=lambda l: None,
             import_provider=RecordingImportProvider({1: wait_done}))
-    with pytest.raises(VMError, match="self-wait: traversal T was started "
-                       r"inside request \d+ \(wait_done\) of the active "
-                       "traversal T"):
-        run_sync(_traversal(vm, 0))
-    assert seen[0][0] == ERROR and seen[0][1].startswith("self-wait")
+    assert run_sync(_traversal(vm, 0)) == 8
+    assert seen == [7] and depth == [1, 2]            # nested, then the outer
     t = calls_of(vm)
-    assert t.live == [] and t.active is None and not t.queue
+    assert t.live == [] and t.calls == [] and t.serving == []
 
 
 def test_the_sv_shim_runs_a_handler_a_double_starts():

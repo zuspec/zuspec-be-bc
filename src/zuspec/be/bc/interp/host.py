@@ -23,11 +23,11 @@ on a thread of its own that blocks at each yield, so the
 interpreter keeps its plain call stack (the debug stub does the same,
 ``debug.py``). Only one of the two threads runs at a time.
 
-Several calls may be live on one VM (host-abi.md "Concurrent calls"):
-at most one action **traversal** is active, a second one waits in a FIFO
-queue (``run`` says ``WAIT TURN``) until it ends, and any number of
-exported **function** calls run alongside it. An interrupt is such a
-function call (:meth:`CallTable.start_function`). :class:`CallTable` keeps
+Several calls may be live on one VM (host-abi.md "Scenario lifecycle",
+"Concurrent calls"): each action **traversal** is a scenario on a private
+copy of the component tree that construction built, so any number overlap,
+and an exported **function** call runs on the tree of the scenario that is
+live. An interrupt is such a function call (:meth:`CallTable.start_function`). :class:`CallTable` keeps
 them; :func:`run_calls` drives several from one host thread, and finds a
 deadlock across them; :meth:`CallTable.step` runs every call that can run
 once, for a host with a loop of its own (``pssvm_step``/``pssvm_pending``).
@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import queue
 import threading
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 
@@ -87,10 +86,9 @@ SEV_ERROR, SEV_FATAL = 1, 2
 
 #: the VM state a traversal's root frame sets (``VM.root_frame``,
 #: ``set_entry``), saved with its call and put back each time the call runs:
-#: a traversal queued behind it, or a function call made with
-#: ``root_frame``, must not change the active one's pins
+#: another traversal, live or only made, must not change its pins or seed
 _TRAVERSAL_STATE = ("arg_bounds", "arg_types", "solved", "bound_frame",
-                    "_bounded")
+                    "_bounded", "_seed")
 _MISSING = object()
 
 
@@ -233,21 +231,22 @@ class HostCall:
     SV task blocked in a transfer while an irq monitor calls
     ``notify_irq``). The first runs on the VM's scheduler; one started
     while another is live gets a ready queue of its own, so each call runs
-    only its own threads (they share the component tree: a channel put by
-    one wakes the other at its next :meth:`run`). A call whose root is an
-    action (``traversal``) takes the VM's one traversal slot when it first
-    runs; while another traversal holds it, :meth:`run` says ``WAIT TURN``
-    and the call waits, in FIFO order, until the slot is free
-    (:class:`CallTable`)."""
+    only its own threads. A call whose root is an action (``traversal``) is
+    a scenario; ``scenario`` is the traversal whose tree a function call
+    shares (:meth:`CallTable.function_tree`): a channel put by one wakes
+    the other at its next :meth:`run`, and the call ends in ERROR if the
+    scenario does."""
 
     def __init__(self, vm, root, on_notify: Optional[Callable] = None,
-                 seed: int = 0, construct: bool = True):
+                 seed: int = 0, construct: bool = True,
+                 scenario: Optional["HostCall"] = None):
         self.vm = vm
         self.construct = construct
+        self.scenario = scenario
         self.root = root
         self.on_notify = on_notify
         self.seed = seed
-        #: the root is an action run: the call needs the traversal slot
+        #: the root is an action run: the call is a scenario
         self.traversal = root is not None and (
             bool(getattr(root, "action", False))
             or getattr(root, "act", None) is not None)
@@ -256,6 +255,8 @@ class HostCall:
                        if self.traversal else None)
         t = self.table = calls_of(vm)
         t.owner = None              # a root frame may have just set the VM's
+        if t.running:               # made from inside a call, which goes on
+            t.restore()
         #: the call's id in events (``HostEvent.call_id``), from 1
         self.id = t.next_call
         t.next_call += 1
@@ -299,11 +300,7 @@ class HostCall:
     # -- the host's side -------------------------------------------------- #
 
     def run(self) -> Request:
-        """Run the call until it needs the host; the request says why. A
-        traversal that cannot have the traversal slot yet says ``WAIT``
-        ``TURN`` and runs nothing; one started from inside a request of the
-        active traversal, which would wait on itself, ends in ``ERROR``
-        (self-wait). After a fatal, a call not started ends in ERROR naming
+        """Run the call until it needs the host; the request says why. After a fatal, a call not started ends in ERROR naming
         it, and one the fatal released gives its ERROR again."""
         if self.over:
             if self.released:
@@ -313,12 +310,6 @@ class HostCall:
             t = self.table
             if t.fatal_exc is not None:
                 return self._fail_unstarted(t.refusal(), quiet=True)
-            if not t.admit(self):
-                exc = t.self_wait(self)
-                if exc is not None:
-                    return self._fail_unstarted(exc)
-                self._last = Request(WAIT, on="TURN")
-                return self._last
             self._thread = threading.Thread(target=self._main, daemon=True,
                                             name="pssvm-call")
             self._thread.start()
@@ -337,8 +328,8 @@ class HostCall:
 
     def abort(self, exc: BaseException) -> Request:
         """End the call in ``ERROR`` with ``exc``, raised where its threads
-        wait as an engine error would be: a deadlock across calls, or a
-        traversal queued behind one. Returns the ERROR request (the last
+        wait as an engine error would be: a deadlock across calls, or the
+        end of its scenario. Returns the ERROR request (the last
         one, for a call already over)."""
         if self.over:
             return self._last
@@ -380,21 +371,15 @@ class HostCall:
         coro = getattr(self.root, "coro", None)
         return getattr(coro, "name", None) or "<call>"
 
-    def queued(self) -> bool:
-        """A traversal waiting for the traversal slot (never started)."""
-        return (self._thread is None and not self.over
-                and self in self.table.queue)
-
     def runnable(self) -> bool:
-        """A run now could do something: not started (and, a traversal,
-        its turn), requests completed, or idle on EVENT or TIME while
+        """A run now could do something: not started, requests completed, or idle on EVENT or TIME while
         another call made progress or a notification arrived. A call
         waiting on TIME is runnable through :func:`run_calls`' clock
         otherwise."""
         if self.over:
             return False
         if self._thread is None:
-            return self.table.admissible(self)
+            return True
         r = self._last
         if r is None or r.status not in (REQS, WAIT):
             return True
@@ -548,6 +533,12 @@ class HostCall:
         t.live.append(self)
         self._enter()
 
+    def _put_state(self) -> None:
+        for k, v in self._state.items():
+            if v is not _MISSING:
+                setattr(self.vm, k, v)
+        self.table.owner = self
+
     def _enter(self) -> None:
         """The call's thread runs: the VM is this call's."""
         vm = self.vm
@@ -555,10 +546,12 @@ class HostCall:
         home = t.home
         vm.host = self
         if self._state is not None and t.owner is not self:
-            for k, v in self._state.items():
-                if v is not _MISSING:
-                    setattr(vm, k, v)
-            t.owner = self
+            self._put_state()
+        if not t.running:
+            t.tree = vm.cobj
+        t.running.append(self)
+        if self.root.cobj is not None:
+            vm.cobj = self.root.cobj
         if self.sched is not home:
             self.sched.now = max(self.sched.now, home.now)
         if self._time is not None:
@@ -577,15 +570,25 @@ class HostCall:
 
     def _leave(self, done: bool = False) -> None:
         """The call's thread stops (a yield, or the end): the VM's own
-        scheduler is back for the host (and for the next call)."""
+        scheduler and the initial tree are back for the host (and for the
+        next call), or those of the call it was run from inside of."""
         vm = self.vm
         t = vm.__dict__.get("_calls")
         if t is None or self.sched is None:
             return
         home = t.home
         home.now = max(home.now, self.sched.now)
-        vm.sched = home
-        self._mark = (home, len(home._ready))
+        if self in t.running:         # not again when an ended call is freed
+            if self._state is not None and t.owner is self:
+                self._state = {k: getattr(vm, k, _MISSING)
+                               for k in _TRAVERSAL_STATE}
+            t.running.remove(self)
+            vm.sched = home
+            self._mark = (home, len(home._ready))
+            if t.running:
+                t.restore()
+            else:
+                vm.cobj, t.tree = t.tree, None
         if done:
             t.drop(self)
 
@@ -792,10 +795,9 @@ class HostCall:
 
 class CallTable:
     """The engine's host state, for one VM (host-abi.md): every call
-    ("Concurrent calls": the live calls, the one traversal slot and its
-    FIFO queue, the function calls started for a host loop to adopt
-    (:meth:`start_function`), the requests a sync loop is serving now
-    (self-wait)); the object handles ("Objects": :meth:`new`,
+    ("Concurrent calls": the live calls, the tree each runs on, the
+    function calls started for a host loop to adopt
+    (:meth:`start_function`), the requests a sync loop is serving now); the object handles ("Objects": :meth:`new`,
     :meth:`release`, :meth:`call`); the linked handlers ("Linking"); the
     listeners and the fatal ("Listeners"); and :meth:`step` /
     :meth:`pending` over every call. :func:`calls_of` gives a VM's."""
@@ -806,10 +808,14 @@ class CallTable:
         self.home = getattr(vm, "sched", None)
         #: calls started and not over, in start order
         self.live: List[HostCall] = []
-        #: the traversal holding the slot (None: free)
-        self.active: Optional[HostCall] = None
-        #: traversals waiting for it, oldest first
-        self.queue: deque = deque()
+        #: calls whose thread runs now, innermost last: more than one when a
+        #: handler called synchronously from inside a call runs another
+        self.running: List[HostCall] = []
+        #: the initial tree while a call runs (``vm.cobj`` is then the
+        #: innermost running call's)
+        self.tree = None
+        #: ids of the private copies not freed yet (:meth:`private_tree`)
+        self._private: set = set()
         #: function calls :meth:`start_function` made, not yet adopted
         self.adopt: List[HostCall] = []
         #: (call, request, host thread) a sync loop is serving, innermost last
@@ -831,62 +837,73 @@ class CallTable:
         #: the object handles (:meth:`new`; ``handles.Handles``)
         self._handles = None
 
-    # -- the traversal slot -------------------------------------------- #
+    # -- component trees ------------------------------------------------ #
 
-    def admissible(self, call: HostCall) -> bool:
-        """``call`` may start now: a function call always; a traversal
-        when the slot is free and it is first in the queue (it joins the
-        queue here if it is not in it)."""
-        if not call.traversal:
-            return True
-        if self.active is call:
-            return True
-        if call not in self.queue:
-            self.queue.append(call)
-        return self.active is None and self.queue[0] is call
+    def initial(self):
+        """The tree construction built (None: no tree)."""
+        return self.tree if self.running else self.vm.cobj
 
-    def admit(self, call: HostCall) -> bool:
-        """:meth:`admissible`, and a traversal admitted takes the slot."""
-        if not self.admissible(call):
-            return False
-        if call.traversal and self.active is not call:
-            self.queue.popleft()
-            self.active = call
-        return True
+    def set_initial(self, tree) -> None:
+        if self.running:
+            self.tree = tree
+        else:
+            self.vm.cobj = tree
+
+    def private_tree(self):
+        """A private copy of the initial tree, freed when the last call on
+        it ends (:meth:`drop`)."""
+        tree = self.initial()
+        if tree is None:
+            return None
+        copy = self.vm.model.components.copy_obj(tree, self.vm.heap)
+        self._private.add(id(copy))
+        return copy
+
+    def free_tree(self, tree) -> None:
+        """Free ``tree`` if it is a private copy not freed yet."""
+        if tree is not None and id(tree) in self._private:
+            self._private.remove(id(tree))
+            self.vm.model.components.free_obj(tree, self.vm.heap)
+
+    def function_tree(self, name: str):
+        """The tree function call ``name`` runs on, and the scenario it
+        belongs to (host-abi.md "Contexts", a null context): the one live
+        scenario's; with none, a private copy of the initial tree; with
+        several, an error that lists them. A traversal is live from when it
+        is made until it is over. A handler construction calls runs on the
+        tree under construction."""
+        if self.running and self.running[-1]._constructing:
+            return self.running[-1].root.cobj, None
+        live = [c for c in self.calls if c.traversal and not c.over]
+        if len(live) > 1:
+            raise HostStateError(
+                f"function {name}: several scenarios are live, and the call "
+                f"does not say which it is for: "
+                f"{', '.join(f'{c.name} (call {c.id})' for c in live)}")
+        if live:
+            return live[0].root.cobj, live[0]
+        return self.private_tree(), None
+
+    def restore(self) -> None:
+        """The innermost running call goes on: the VM is its again."""
+        vm, top = self.vm, self.running[-1]
+        vm.host = top
+        vm.sched = top.sched
+        vm.cobj = top.root.cobj if top.root.cobj is not None else self.tree
+        if top._state is not None and self.owner is not top:
+            top._put_state()
 
     def drop(self, call: HostCall) -> None:
-        """``call`` is over (or ended): it leaves the live set, the slot or
-        the queue."""
+        """``call`` is over (or ended): it leaves the live set, and a
+        private tree no call is left on is freed."""
         if call in self.calls:
             self.calls.remove(call)
         if call in self.live:
             self.live.remove(call)
-        if self.active is call:
-            self.active = None
-        if call in self.queue:
-            self.queue.remove(call)
-
-    def self_wait(self, call: HostCall) -> Optional[VMError]:
-        """The error for traversal ``call``, queued, when this host thread
-        is inside a request of the active traversal: that traversal cannot
-        end before the request returns, and the request waits for
-        ``call``. None: the wait is an ordinary one."""
-        a, me = self.active, threading.get_ident()
-        for c, q, tid in reversed(self.serving):
-            if c is a and tid == me:
-                if q.api != API_MEM:
-                    what = q.name or f"fn {q.fn}"
-                else:
-                    what = (f"{'read' if q.kind == 'r' else 'write'} "
-                            f"of 0x{q.addr:x}")
-                return VMError(
-                    f"self-wait: traversal {call.name} was started inside "
-                    f"request {q.req_id} ({what}) of the active traversal "
-                    f"{a.name}; it would wait for {a.name} to end, and "
-                    f"{a.name} waits for that request. One traversal runs at "
-                    f"a time: start the second after the first ends, or call "
-                    f"a function instead")
-        return None
+        tree = call.root.cobj if call.root is not None else None
+        if not any(c.root is not None and c.root.cobj is tree
+                   for c in self.calls):
+            self.free_tree(tree)
 
     # -- function calls ------------------------------------------------- #
 
@@ -894,20 +911,20 @@ class CallTable:
                        on_notify: Optional[Callable] = None) -> HostCall:
         """Start exported function ``entry`` (a function ENTRY's symbol, its
         unqualified name, or a coroutine index) in component instance
-        ``comp`` of the VM's tree, as a call of its own: an interrupt
-        handler, which may make blocking imports while a traversal waits.
-        It never queues. The next :func:`run_sync` or :func:`run_calls` loop
+        ``comp`` of the live scenario's tree (:meth:`function_tree`), as a
+        call of its own: an interrupt handler, which may make blocking
+        imports while the scenario waits. The next :func:`run_sync` or :func:`run_calls` loop
         on this VM adopts and drives it; another host runs it itself."""
         vm = self.vm
         coro = _function_coro(vm.model, entry)
         frame = self.home.new_frame(vm.model.coros[coro], seed=seed,
                                     obj=vm._new_obj(coro))
-        frame.cobj = getattr(vm, "cobj", None)
+        frame.cobj, scenario = self.function_tree(frame.coro.name)
         if frame.cobj is not None:
             vm.set_comp(frame, comp)
         frame.args = list(args)
         call = HostCall(vm, frame, on_notify=on_notify, seed=seed,
-                        construct=False)
+                        construct=False, scenario=scenario)
         self.adopt.append(call)
         return call
 
@@ -946,8 +963,10 @@ class CallTable:
     def call(self, obj: int, method: str = "", args=(), seed: int = 0) -> HostCall:
         """``pssvm_call``: a call keyed by object: a traversal of action
         object ``obj`` (``method`` "" or its action), or function
-        ``method`` of component ``obj``; ``$run_end`` on the root runs the
-        tree's ``exec run_end`` blocks. The call runs at its first
+        ``method`` of component ``obj``. A traversal is a scenario on a
+        private copy of the tree, with its ``exec run_start`` and
+        ``run_end`` blocks around it; a function runs on the live
+        scenario's (:meth:`function_tree`). The call runs at its first
         ``run`` (or :meth:`step`)."""
         return self.handles.call(obj, method, args, seed)
 
@@ -1090,8 +1109,9 @@ class CallTable:
 
     def ended(self, call: HostCall, r: Request) -> None:
         """``call`` is over: its completion callbacks, then, for an ERROR
-        the call did not get from a fatal elsewhere, the listeners (a
-        fatal error: :meth:`fatal`)."""
+        the call did not get from elsewhere, the listeners (a fatal error:
+        :meth:`fatal`). A scenario that failed ends the function calls into
+        it with the same error, which is reported once."""
         fns, call._done_fns = call._done_fns, []
         for fn in fns:
             fn(call, r)
@@ -1102,6 +1122,11 @@ class CallTable:
         if getattr(exc, "fatal", False) or call.escalate:
             self.fatal(exc, call)
             return
+        for c in list(self.calls):
+            # one running now (this error came from inside it) runs on
+            if c.scenario is call and not c.over and c not in self.running:
+                c.released = True
+                c.abort(exc)
         ev = None
         for l in list(self.listeners):
             f = getattr(l, "on_error", None)
@@ -1111,7 +1136,7 @@ class CallTable:
     def fatal(self, exc: BaseException, call: Optional[HostCall] = None) -> None:
         """The VM cannot go on (``exc``; ``call`` the one it happened in, if
         one): the listeners hear it, then every other call ends in ERROR
-        with it, started or queued, so none waits for ever; later calls are
+        with it, started or not, so none waits for ever; later calls are
         refused until a new tree is built (:meth:`new`). With no listener,
         ``exc`` is raised here once they are released."""
         if self.fatal_exc is None:
@@ -1218,9 +1243,8 @@ class CallTable:
         for c in calls:
             if c.over:
                 continue
-            if c.queued() or (c._thread is None and c.traversal):
-                act = self.active.name if self.active is not None else "?"
-                out.append(f"{c.name} (queued behind traversal {act})")
+            if c._thread is None:
+                out.append(f"{c.name} (not started)")
             elif c._last is not None and c._last.status == WAIT:
                 out.append(f"{c.name} (waits on "
                            f"{'an event' if c._last.on == 'EVENT' else c._last.on})")
@@ -1331,11 +1355,6 @@ class _Loop:
             if c.over:
                 continue
             if not c.runnable():
-                exc = (self.table.self_wait(c)
-                       if c._thread is None and c.traversal else None)
-                if exc is not None:
-                    c._fail_unstarted(exc)
-                    ran = True
                 continue
             if (c._last is not None and c._last.status == WAIT
                     and c._last.on == "TIME"):
@@ -1414,8 +1433,7 @@ def run_calls(calls, memory=None, import_provider=None,
               wait_event: Optional[Callable[[], bool]] = None) -> List[Request]:
     """Run ``calls`` (of one VM) to their ends from one host thread, as
     the host ABI allows several live calls (host-abi.md "Concurrent
-    calls"): a traversal queued behind another starts when it ends, in
-    FIFO order; function calls run alongside, and those started meanwhile
+    calls"): they overlap, and function calls started meanwhile
     (``start_function``: an interrupt) are adopted. Requests are served
     as :func:`run_sync` serves them; ``wait_time``/``wait_event`` are its
     hooks. A deadlock -- no live call can run, no timer is due and the host
@@ -1460,11 +1478,6 @@ def run_sync(call: HostCall, memory=None, import_provider=None,
             if st == "done":
                 return call.result
             if st == "idle":
-                if call._thread is None and call.traversal and not call.over:
-                    raise HostStateError(
-                        f"traversal {call.name} is queued behind "
-                        f"{loop.table.active.name if loop.table.active else '?'}"
-                        f", which this loop does not drive")
                 loop.dead()
     except BaseException:
         for c in loop.calls:

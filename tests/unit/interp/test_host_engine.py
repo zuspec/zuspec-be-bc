@@ -2,8 +2,8 @@
 "Linking", "Listeners", "Driving every call", "Completion"; pssc
 pssvm-plan step 6): object handles, linked handlers and the synchronous
 non-blocking import (construction may call one), listeners for a call's
-error and the VM's fatal (which releases every blocked and queued call),
-and step/pending over every call.
+error and the VM's fatal (which releases every other call), step/pending
+over every call, and "Scenario lifecycle": a private tree per root action.
 """
 import types
 
@@ -11,6 +11,8 @@ import pytest
 
 from zuspec.be.bc.interp.components import CompTable
 from zuspec.be.bc.interp.extern import Memory, RecordingImportProvider
+from zuspec.be.bc.interp.heap import (HEAP_CELL_COLL, HEAP_CELL_STR,
+                                      HEAPK_LIST)
 from zuspec.be.bc.interp.host import (DEFER, DONE, ERROR, NO_EXECUTOR,
                                       PEND_READY, PEND_REQS, PEND_TIME, REQS,
                                       SEV_ERROR, SEV_FATAL, HostStateError,
@@ -240,30 +242,9 @@ def test_a_listener_hears_a_calls_error_and_the_vm_goes_on():
     assert run_sync(t.call(root, "get")) == 70     # the next call runs
 
 
-def test_a_listener_hears_a_self_wait_as_an_error():
-    rec = _Rec()
-
-    def ext(args):
-        r = t.call(t.new("A", root)).run()        # the second traversal
-        seen.append(r.status)
-        return 0
-
-    seen = []
-    vm, t = _engine()
-    t.add_listener(rec)
-    root = t.new("C")
-    run_sync(t.call(t.new("A", root)),
-             import_provider=RecordingImportProvider({EXT: ext}))
-    assert seen == [ERROR]
-    (ev,) = rec.errors
-    assert ev.msg.startswith("self-wait: traversal A was started inside "
-                             "request") and ev.sev == SEV_ERROR
-    assert not rec.fatals
-
-
 def _deadlocked(t, root):
     """A traversal parked on ext, a function spinning on what nothing
-    writes, and a traversal queued behind the first."""
+    writes, and a second traversal, not started."""
     a = t.call(t.new("A", root))
     spin = t.call(root, "spin")
     b = t.call(t.new("A", root))
@@ -273,14 +254,15 @@ def _deadlocked(t, root):
 def test_a_deadlock_is_a_fatal_the_default_listener_ends_the_run_with():
     vm, t = _engine()
     root = t.new("C")
-    a, spin, b = _deadlocked(t, root)
-    assert a.run().status == REQS                   # a holds the slot, parked
-    with pytest.raises(VMError, match=r"deadlock: .*spin \(waits on an event\), "
-                       r"A \(queued behind traversal A\)"):
-        run_calls([spin, b])
-    # released, not hanging: every call is over, started or queued
-    assert all(c.over and c.status == ERROR for c in (a, spin, b))
-    assert t.live == [] and t.active is None and not t.queue
+    a = t.call(t.new("A", root))
+    spin, w = t.call(root, "spin"), t.call(root, "spin")
+    b = t.call(t.new("A", root))
+    assert a.run().status == REQS                   # parked on ext; no loop serves it
+    with pytest.raises(VMError, match=r"deadlock: .*spin \(waits on an event\)"):
+        run_calls([spin, w])
+    # released, not hanging: every call is over, started or not
+    assert all(c.over and c.status == ERROR for c in (a, spin, w, b))
+    assert t.live == [] and t.calls == []
     assert a.run().status == ERROR                  # a released call says so again
 
 
@@ -290,13 +272,13 @@ def test_a_listener_that_only_records_a_fatal_lets_the_host_decide():
     t.add_listener(rec)
     root = t.new("C")
     a, spin, b = _deadlocked(t, root)
-    assert a.run().status == REQS                   # a holds the slot, parked
-    rs = run_calls([spin, b])                       # no raise
-    assert [r.status for r in rs] == [ERROR, ERROR]
+    assert a.run().status == REQS                   # parked on ext; no loop serves it
+    rs = run_calls([spin])                          # no raise
+    assert [r.status for r in rs] == [ERROR]
     (ev,) = rec.fatals
     assert ev.sev == SEV_FATAL and ev.call_id == 0 and "deadlock" in ev.msg
     assert not rec.errors                           # released calls: no events
-    assert a.over and a.request.error["message"] == ev.msg
+    assert a.over and b.over and a.request.error["message"] == ev.msg
     # the VM refuses every later call, naming the fatal, until a new tree
     r = t.call(root, "get").run()
     assert r.status == ERROR and r.error["message"].startswith(
@@ -321,7 +303,7 @@ def test_a_raising_listener_ends_the_loop_after_the_release():
     a, spin, b = _deadlocked(t, root)
     assert a.run().status == REQS
     with pytest.raises(_Stop):
-        run_calls([spin, b])
+        run_calls([spin])
     assert a.over and spin.over and b.over          # released all the same
 
 
@@ -332,22 +314,22 @@ def test_step_runs_every_call_and_pending_says_what_is_left():
     root = t.new("C")
     a = t.call(t.new("A", root))
     g = t.call(root, "get")
-    b = t.call(t.new("A", root))                     # queued behind a
-    # b cannot run before a has had the traversal slot
-    assert t.pending().flags == PEND_READY and t.pending().ready == 2
+    b = t.call(t.new("A", root))
+    assert t.pending().flags == PEND_READY and t.pending().ready == 3
     done = []
     g.on_done(lambda c, r: done.append((c.id, r.status)))
-    assert t.step() == 2 and b.request is None       # a parks, g ends
+    assert t.step() == 3                             # a parks, g ends, b parks
     assert done == [(g.id, DONE)] and g.result == 70
+    assert a.request.status == b.request.status == REQS
     p = t.pending()
-    assert (p.ready, p.reqs, p.flags) == (0, 1, PEND_REQS)
+    assert (p.ready, p.reqs, p.flags) == (0, 2, PEND_REQS)
     assert t.step() == 0                             # nothing can run
     q = a.take()
     assert q.name == "p::ext" and a.take() is None
     a.complete(q.req_id, 3)
     assert t.pending().ready == 1
     assert t.step(budget=1) == 1 and a.status == DONE
-    assert t.step() == 1 and b.request.status == REQS   # b's turn now
+    assert t.step() == 0 and not b.over              # b waits for its own
     assert not t.pending().ready and t.pending().reqs == 1
 
 
@@ -420,3 +402,191 @@ def test_the_shim_reports_a_fatal_and_releases_the_other_calls(capsys):
     assert eng.fatal() == "engine lost"
     assert "PSSVM FATAL" not in capsys.readouterr().out   # SV says it
     assert eng.run(hs) == -1 and "engine lost" in eng.error(hs)
+
+
+# -- scenario lifecycle: a private tree per root action ------------------------- #
+
+def _scenarios(hooks=False):
+    """:func:`_model` with action ``W``: ``x = x + 1; ext(x); a = x``, and
+    function ``C::bump``: ``x = x + 10; ext(x); return x``. ``hooks``: a
+    ``$run_start`` that does ``y = y + 1; cfg(100)`` and a ``$run_end``,
+    ``cfg(y + 200)``."""
+    m = _model()
+
+    def add(by):
+        return [Instr(Op.LD_COMP, args=(1, 0)), Instr(Op.CONST, args=(2,), imm=by),
+                Instr(Op.ADD, args=(1, 1, 2)), Instr(Op.ST_COMP, args=(1, 0)),
+                Instr(Op.IMPORT, args=(EXT, 3, 1),
+                      flags=INSTR_F_HAS_RET | INSTR_F_BLOCKING),
+                Instr(Op.LD_COMP, args=(1, 0))]
+
+    if hooks:
+        m.components.run_hooks = True
+        m.coros += [
+            CoroDescriptor(name="$run_start", code=[
+                Instr(Op.LD_COMP, args=(1, 1)), Instr(Op.CONST, args=(2,), imm=1),
+                Instr(Op.ADD, args=(1, 1, 2)), Instr(Op.ST_COMP, args=(1, 1))]
+                + _import(CFG, 100, blocking=False) + [Instr(Op.RET)]),
+            CoroDescriptor(name="$run_end", code=[
+                Instr(Op.LD_COMP, args=(1, 1)), Instr(Op.CONST, args=(2,), imm=200),
+                Instr(Op.ADD, args=(0, 1, 2)),
+                Instr(Op.IMPORT, args=(CFG, 1, 0), flags=INSTR_F_HAS_RET),
+                Instr(Op.RET)])]
+    n = len(m.coros)
+    m.coros += [CoroDescriptor(name="W", code=add(1) + [
+                    Instr(Op.ST_FIELD, args=(1, 0)), Instr(Op.RET)]),
+                CoroDescriptor(name="C::bump", code=add(10) + [Instr(Op.RET, (1,))])]
+    m.entries["W"] = EntryPoint(coro=n, kind="action", qname="pss_top::W")
+    m.entries["C::bump"] = EntryPoint(coro=n + 1, kind="function", comp_type="C")
+    m.obj_layouts[n] = ["a"]
+    vm = _vm(m)
+    t = calls_of(vm)
+    seen = []
+    t.link("q", lambda q: seen.append(q.args[0]) or q.args[0] * 10)
+    root = t.new("C")
+    seen.clear()                                    # construction's cfg(7)
+    return vm, t, root, seen
+
+
+def _answer(c):
+    q = c.take()
+    c.complete(q.req_id, 0)
+    return q.args[0]
+
+
+def test_each_scenario_sees_only_its_own_component_writes():
+    vm, t, root, _ = _scenarios()
+    init = vm.cobj
+    o1, o2 = t.new("W", root), t.new("W", root)
+    a, b = t.call(o1), t.call(o2)
+    assert len({id(init), id(a.root.cobj), id(b.root.cobj)}) == 3
+    assert a.run().status == b.run().status == REQS   # both live
+    assert vm.cobj is init and init.get_field(0) == 70
+    assert (_answer(a), _answer(b)) == (71, 71)       # not 71, 72
+    assert a.run().status == b.run().status == DONE
+    assert t.field(o1, "a") == t.field(o2, "a") == 71
+    # one after another is the same: each starts from what creation left
+    o3 = t.new("W", root)
+    run_sync(t.call(o3))
+    assert t.field(o3, "a") == 71 and init.get_field(0) == 70
+
+
+def test_run_start_and_run_end_run_once_per_action_on_its_own_tree():
+    vm, t, root, seen = _scenarios(hooks=True)
+    a, b = t.call(t.new("W", root)), t.call(t.new("W", root))
+    assert a.run().status == b.run().status == REQS
+    assert seen == [100, 100]                         # before each body
+    _answer(a), _answer(b)
+    assert b.run().status == DONE and seen == [100, 100, 201]
+    assert a.run().status == DONE and seen == [100, 100, 201, 201]
+    run_sync(t.call(root, "get"))                     # not around a function
+    assert len(seen) == 4 and vm.cobj.get_field(1) == 0
+    with pytest.raises(HostStateError, match="no function entry .\\$run_end"):
+        t.call(root, "$run_end")
+
+
+@pytest.mark.parametrize("start", ["call", "start_function"])
+def test_a_function_runs_on_the_one_live_scenario(start):
+    vm, t, root, _ = _scenarios()
+
+    def fn():
+        return (t.call(root, "bump") if start == "call"
+                else t.start_function("C::bump"))
+
+    # none live: a temporary copy each, dropped with the call
+    f, g = fn(), fn()
+    assert f.root.cobj is not g.root.cobj
+    assert f.run().status == g.run().status == REQS
+    assert (_answer(f), _answer(g)) == (80, 80)
+    assert f.run().status == g.run().status == DONE
+    assert vm.cobj.get_field(0) == 70
+    # one: its tree, both ways
+    o = t.new("W", root)
+    a = t.call(o)
+    assert a.run().status == REQS and _answer(a) == 71
+    f = fn()
+    assert f.run().status == REQS and _answer(f) == 81
+    assert a.run().status == DONE and t.field(o, "a") == 81
+    assert f.run().status == DONE and f.result == 81  # it outlives the action
+    # two: refused, naming both, and nothing is left behind
+    a, b = t.call(t.new("W", root)), t.call(t.new("W", root))
+    with pytest.raises(HostStateError, match="several scenarios are live.*: "
+                       rf"W \(call {a.id}\), W \(call {b.id}\)"):
+        fn()
+    assert t.calls == [a, b]
+    b.end()
+    assert fn().root.cobj is a.root.cobj
+
+
+def test_a_failed_scenario_ends_only_the_calls_into_it():
+    vm, t, root, _ = _scenarios()
+    rec = _Rec()
+    t.add_listener(rec)
+    a = t.call(t.new("W", root))
+    f, g = t.call(root, "bump"), t.call(root, "bump")
+    b = t.call(t.new("W", root))
+    for c in (a, f, g, b):
+        assert c.run().status == REQS
+    g.fail(g.take().req_id, VMError("handler lost"))  # a function's error is
+    assert g.run().status == ERROR                    # its own
+    assert not (a.over or f.over or b.over)
+    a.fail(a.take().req_id, VMError("bus error"))
+    assert a.run().status == ERROR
+    assert f.over and f.request.error["message"] == "bus error"
+    assert [e.msg for e in rec.errors] == ["handler lost", "bus error"]
+    assert not rec.fatals and not b.over
+    _answer(b)
+    assert b.run().status == DONE and t.calls == []
+
+
+def test_a_call_run_from_inside_another_gives_the_vm_back():
+    # a linked non-blocking import is called on the call's own thread: what
+    # it runs there must leave the outer call its host, scheduler and tree
+    vm, t, root, _ = _scenarios()
+    inner = []
+
+    def cfg(q):
+        if q.args[0] == 5 and not inner:
+            before = vm.host, vm.sched, vm.cobj
+            c = t.call(t.new("W", root))
+            inner.append(c)
+            assert c.run().status == REQS and _answer(c) == 71
+            assert (vm.host, vm.sched, vm.cobj) == before
+            assert c.run().status == DONE
+            assert (vm.host, vm.sched, vm.cobj) == before
+        return 6
+
+    t.link("q", cfg)
+    init = vm.cobj
+    a = t.new("A", root)
+    c = t.call(a)
+    assert c.run().status == REQS and _answer(c) == 6   # still a request
+    assert c.run().status == DONE and inner[0].status == DONE
+    assert vm.cobj is init and init.get_field(0) == 70 and t.running == []
+
+
+def test_a_scenarios_strings_and_collections_are_copied_and_freed():
+    vm, t, root, _ = _scenarios()
+    vm.model.components.slot_types = [{"kind": "int"}, {"kind": "list"}]
+    heap, init = vm.heap, vm.cobj
+    s = heap.new_str(b"abc")
+    lst = heap.alloc(HEAPK_LIST, [s], cell=HEAP_CELL_STR)
+    init.set_field(1, lst)
+    live, size = heap.live, heap.bytes
+    a, b = t.call(t.new("W", root)), t.call(t.new("W", root))
+    assert heap.live == live + 4                      # a list, a string: twice
+    mine = a.root.cobj.get_field(1)
+    assert mine != lst and heap.text(heap.obj(mine).data[0]) == b"abc"
+    heap.free(mine, HEAP_CELL_COLL)                   # as a store does
+    a.root.cobj.set_field(1, 0)
+    assert heap.text(heap.obj(lst).data[0]) == b"abc"
+    assert a.run().status == REQS
+    b.end()                                           # never started
+    f = t.call(root, "bump")                          # shares a's copy
+    a.root.cobj.set_field(1, heap.alloc(HEAPK_LIST, []))
+    _answer(a)
+    assert a.run().status == DONE and heap.live == live + 1
+    f.end()                                           # the last call on it
+    assert (heap.live, heap.bytes) == (live, size)
+    run_sync(t.call(root, "get"))                     # a temporary copy
+    assert (heap.live, heap.bytes) == (live, size)

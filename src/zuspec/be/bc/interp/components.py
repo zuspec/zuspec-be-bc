@@ -13,9 +13,14 @@ action's ``pre_solve``).
 from typing import FrozenSet, List, Optional, Set
 
 from .extern import Obj
+from .heap import HEAP_CELL_COLL, HEAP_CELL_STR
 
 #: A register group's handle slot (ir-core ``comp_tree.HANDLE``).
 HANDLE = "$handle"
+
+#: slot kinds whose value is a heap handle -> the heap cell kind
+_HEAP_SLOTS = {"list": HEAP_CELL_COLL, "map": HEAP_CELL_COLL,
+               "set": HEAP_CELL_COLL, "string": HEAP_CELL_STR}
 
 
 class CompObj(Obj):
@@ -70,6 +75,31 @@ class CompTable:
         if handles:
             return CompObj(self.names, handles)
         return Obj(field_names=self.names)
+
+    def _heap_slots(self):
+        """(slot, heap cell kind) of each slot that holds a heap handle."""
+        for i, d in enumerate(self.slot_types):
+            ck = _HEAP_SLOTS.get((d or {}).get("kind"))
+            if ck is not None:
+                yield i, ck
+
+    def copy_obj(self, src: Obj, heap) -> Obj:
+        """A private copy of tree *src* (host-abi.md "Scenario lifecycle"):
+        its strings and collections are copied too, as a store to a slot
+        frees the value it held."""
+        obj = self.new_obj()
+        obj.values = list(src.values)
+        if isinstance(src, CompObj):
+            obj.placed = set(src.placed)
+        for i, ck in self._heap_slots():
+            obj.values[i] = heap.copy(obj.values[i], ck)
+        return obj
+
+    def free_obj(self, obj: Obj, heap) -> None:
+        """Free what tree *obj* (:meth:`copy_obj`) holds on the heap."""
+        for i, ck in self._heap_slots():
+            heap.free(obj.values[i], ck)
+            obj.values[i] = 0
 
     def group_handle_slot(self, inst: int) -> Optional[int]:
         """The ``$handle`` slot of the register group register instance

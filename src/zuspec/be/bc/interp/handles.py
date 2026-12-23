@@ -58,9 +58,6 @@ class Handles:
         self.next = 1
         #: the root's handle (0: no tree)
         self.root = 0
-        #: a traversal ran since the tree was built: the first runs the
-        #: tree's ``exec run_start`` blocks (F2.5)
-        self.run_started = False
 
     def _err(self, msg: str):
         from .host import HostStateError
@@ -112,14 +109,14 @@ class Handles:
                             f"it first (one root per engine)")
         if args:
             raise self._err(f"{type_} takes no constructor arguments on bc yet")
-        vm.cobj = comps.new_obj()
+        tree = comps.new_obj()
+        t.set_initial(tree)
         vm._seed = seed
         t.fatal_exc = None          # a new tree: the VM goes on
         t.owner = None
-        self.run_started = False
         if comps.init_coro is not None:
             frame = t.home.new_frame(model.coros[comps.init_coro], seed=seed)
-            frame.cobj = vm.cobj
+            frame.cobj = tree
             vm.set_comp(frame, 0)
             c = HostCall(vm, frame, seed=seed, construct=False)
             c._constructing = True
@@ -132,7 +129,7 @@ class Handles:
                 if r.status == ERROR:
                     raise r.exc
             except BaseException:
-                vm.cobj = None        # no tree, and no handle
+                t.set_initial(None)   # no tree, and no handle
                 raise
             finally:
                 if not c.over:
@@ -236,7 +233,7 @@ class Handles:
             for k in list(self.tab):
                 self._kill(k)
             self.root = 0
-            self.t.vm.cobj = None
+            self.t.set_initial(None)
             return
         if o.kind == ACTION and o.call is not None and not o.call.over:
             raise self._err(f"cannot release handle {h}: a call runs on it")
@@ -258,39 +255,30 @@ class Handles:
                                 f"traversed, it has no method '{method}'")
             if o.call is not None and not o.call.over:
                 raise self._err(f"handle {obj}: a call already runs on it")
-            hooks = "start" if not self.run_started else False
-            self.run_started = True
+            # a scenario of its own: a private copy of the initial tree
+            cobj = self.t.private_tree()
             try:
                 frame = vm.root_frame(o.coro, seed, obj=o.obj, args=list(args),
-                                      cobj=vm.cobj, hooks=hooks, pins=o.pins,
-                                      comp=o.comp)
+                                      cobj=cobj, pins=o.pins, comp=o.comp)
             except TypeError as e:
+                self.t.free_tree(cobj)
                 raise self._err(str(e)) from None
             c = HostCall(vm, frame, seed=seed, construct=False)
             o.call = c
             return c
-        comps = model.components
-        if method == "$run_end":
-            if o.kind != ROOT or comps.run_end_coro is None:
-                raise self._err("$run_end is called on the root of a tree "
-                                "with exec run_end blocks")
-            self.run_started = False
-            coro, params = comps.run_end_coro, []
-            comp = o.comp
-        else:
-            e = self._function(o, method)
-            coro, params = e.coro, e.params
-            # a package function runs in the root, where its `pss_top` is
-            comp = o.comp if e.comp_type is not None else 0
-        if len(args) != len(params):
-            raise self._err(f"{o.type}::{method} takes {len(params)} "
+        e = self._function(o, method)
+        # a package function runs in the root, where its `pss_top` is
+        comp = o.comp if e.comp_type is not None else 0
+        if len(args) != len(e.params):
+            raise self._err(f"{o.type}::{method} takes {len(e.params)} "
                             f"arguments, not {len(args)}")
-        frame = self.t.home.new_frame(model.coros[coro], seed=seed,
-                                      obj=vm._new_obj(coro))
-        frame.cobj = vm.cobj
+        frame = self.t.home.new_frame(model.coros[e.coro], seed=seed,
+                                      obj=vm._new_obj(e.coro))
+        frame.cobj, scenario = self.t.function_tree(method)
         vm.set_comp(frame, comp)
         frame.args = list(args)
-        return HostCall(vm, frame, seed=seed, construct=False)
+        return HostCall(vm, frame, seed=seed, construct=False,
+                        scenario=scenario)
 
     def _function(self, o: _Obj, method: str):
         """The entry of function ``method`` of component ``o`` (by symbol
