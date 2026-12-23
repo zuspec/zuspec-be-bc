@@ -4827,30 +4827,45 @@ def _get_context(ctx: CoroCtx, e, of: Union[str, CompCtx]) -> int:
             _runtime_error(ctx, "get_context() of a null executor reference")
             _patch(ctx, brz, len(ctx.code))
     else:
-        x = _const(ctx, _exec_row_of(ctx, e, of))
+        x = _exec_row_of(ctx, of)
     rd = ctx.new_reg()
     ctx.emit(Op.EXEC_CTX, (rd, x), src_ref=ctx.cur_src_ref)
     return rd
 
 
-def _exec_row_of(ctx: CoroCtx, e, of: CompCtx) -> int:
-    """The EXEC row of the executor instance *of*. An executor that is the
-    only one of its type is known wherever the code runs (a function's called
-    form or entry serves every instance of its component type, so its frame's
-    instance is not static); else the frame's instance must be static."""
+def _exec_row_of(ctx: CoroCtx, of: CompCtx) -> int:
+    """A register with the EXEC row of the executor instance *of*. An executor
+    that is the only one of its type is known wherever the code runs, and any
+    is where the frame's instance is static. Else (a function's called form or
+    entry serves every instance of its component type, and an action may run in
+    several) the row is found from the instance the frame runs in."""
     rows = exec_rows(ctx.lowerer)
-    same = [k for k, i in enumerate(rows)
+    same = [(k, i.id) for k, i in enumerate(rows)
             if ctx.lowerer.comps.is_a(i.type_qname, of.type_qname)]
     if len(same) == 1:
-        return same[0]
-    frame = _frame_instance(ctx, e, "get_context() of an executor instance")
-    ids = [i.id for i in rows]
-    if frame is None or frame.id + of.inst not in ids:
-        raise LoweringError(f"get_context() of an executor instance of "
-                            f"{of.type_qname!r}, which has {len(same)} instances: "
-                            f"bc cannot tell yet which one this function runs for; "
-                            f"executor().get_context() works here", loc=_loc(e))
-    return ids.index(frame.id + of.inst)
+        return _const(ctx, same[0][0])
+    st = proc_state(ctx)
+    # an entry sets comp_self, and a called form is shared by its callers
+    shared = st.comp_self is not None or any(f.called for f in st.fns)
+    frame = st.frame_at if shared else _ref_frame(ctx)
+    if frame is not None:
+        return _const(ctx, [i.id for i in rows].index(frame.id + of.inst))
+    me, out, ends = ctx.new_reg(), ctx.new_reg(), []
+    ctx.emit(Op.COMP_GET, (me,), src_ref=ctx.cur_src_ref)
+    ctx.emit(Op.MOV, (out, _const(ctx, 0xFFFFFFFF)))
+    for k, inst in same:
+        if inst < of.inst:
+            continue                            # no frame is that far before it
+        brz = ctx.emit(Op.BRZ, (_op(ctx, Op.CMP_EQ, me,
+                                    _const(ctx, inst - of.inst)), 0))
+        ctx.emit(Op.MOV, (out, _const(ctx, k)))
+        ends.append(ctx.emit(Op.BR, (0,)))
+        _patch(ctx, brz, len(ctx.code))
+    _runtime_error(ctx, f"get_context(): no executor of type {of.type_qname!r} "
+                        f"is where this code runs")
+    for at in ends:
+        _patch(ctx, at, len(ctx.code))
+    return out
 
 
 def _exec_handle_fns(ctx: CoroCtx, e, name: str, t: T) -> list:

@@ -610,6 +610,15 @@ def _op_exec_ctx(vm, frame, ins):
     return CONTINUE
 
 
+def _op_comp_get(vm, frame, ins):
+    """COMP_GET: ``args[0]`` = the component instance the frame runs in."""
+    if frame.comp is None:
+        raise VMError("the component instance is read before the action's solve "
+                      "chose it (comp, LRM 13.4.5)")
+    _set(frame, ins.args[0], frame.comp)
+    return CONTINUE
+
+
 def _op_heap(vm, frame, ins):
     """HEAP (F6.9c): a heap sub-op on the VM's heap (``heap.exec_heap``)."""
     exec_heap(vm, frame, ins)
@@ -969,6 +978,7 @@ _ORCH = {
     Op.EXEC_SET: _op_exec_set,
     Op.EXEC_GET: _op_exec_get,
     Op.EXEC_CTX: _op_exec_ctx,
+    Op.COMP_GET: _op_comp_get,
     Op.HEAP: _op_heap,
     # PAR desugars to SPAWN/JOIN at lowering, so the VM never sees a PAR op.
     Op.PAR: _reject("PAR"),

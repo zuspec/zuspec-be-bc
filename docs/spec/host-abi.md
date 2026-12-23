@@ -647,8 +647,8 @@ several scenarios on one bench; these rules are ours.
   function it is refused in solve code and construction; a null reference is
   a run-time error. An exported function serves every instance of its
   component type, so one that names an executor instance (a bare
-  `get_context()` in an executor's function too) is refused when several
-  executors have that type.
+  `get_context()` in an executor's function too) finds the executor from the
+  instance it runs in (`COMP_GET`) when several executors have that type.
 - **The value** is `call_id << 32 | (executor + 1)`, with the low half 0 for
   no executor: call ids are not reused, so neither are contexts. Hosts must
   not take it apart.

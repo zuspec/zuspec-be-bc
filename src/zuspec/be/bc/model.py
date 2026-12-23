@@ -156,6 +156,9 @@ class Op(enum.IntEnum):
     #: 21.7.1.1.1) of the executor rs holds (an EXEC row id) in the scenario
     #: the frame runs in; 0 in a run no host call made, and in construction
     EXEC_CTX = 0x88
+    #: arg0 = rd: rd = the component instance the frame runs in, numbered
+    #: from the root (a COMP index)
+    COMP_GET = 0x89
 
 
 #: Orchestration-tier opcodes (the suspend-capable / scheduler-driving ops).
@@ -164,6 +167,7 @@ ORCH_OPS = frozenset({
     Op.SELECT, Op.SOLVE, Op.BIND, Op.YIELD, Op.IMPORT,
     Op.SCOPE_ENTER, Op.SOLVE_NODE, Op.CALL, Op.SOLVE_GET, Op.SOLVE_PIN,
     Op.COV_SAMPLE, Op.EXEC_SET, Op.EXEC_GET, Op.EXEC_CTX,
+    Op.COMP_GET,
 })
 
 #: Ops that unconditionally end an FSM block by suspending (D§4.1, coro_fsm).

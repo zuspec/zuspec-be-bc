@@ -843,6 +843,15 @@ def test_the_shim_serves_a_request_in_its_context():
     assert eng.is_live(ctx) == 1 and eng.is_live(0) == 0
 
 
+def test_comp_get_is_the_instance_the_frame_runs_in():
+    vm, t, root, _ = _scenarios()
+    for c in vm.model.coros:
+        if c.name in ("C::get", "S::get"):
+            c.code = [Instr(Op.COMP_GET, args=(0,)), Instr(Op.RET, (0,))]
+    assert run_sync(t.call(root, "get")) == 0
+    assert run_sync(t.call(t.sub(root, "sub"), "get")) == 1
+
+
 def test_exec_ctx_is_the_context_the_threads_requests_carry():
     """``executor().get_context()``: EXEC_CTX of EXEC_GET."""
     vm, t, root, _ = _scenarios()

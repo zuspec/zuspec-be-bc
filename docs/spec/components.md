@@ -45,6 +45,10 @@ a slot from a register.
 `LD_COMP`/`ST_COMP` in a frame whose instance is not chosen yet (an action's
 `pre_solve`, when its solve chooses its instance) is a run-time error.
 
+`COMP_GET` (0x89, pss) puts the frame's instance, numbered from the root, in
+`arg0`; it is the same error where the instance is not chosen yet. Instances
+with no slots share a base, so a base does not tell the instance.
+
 ## Channels
 
 A `channel_c<T, D>` attribute (LRM 21.9.1) is `2 + D` slots of the instance that

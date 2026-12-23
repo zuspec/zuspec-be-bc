@@ -308,7 +308,7 @@ header flag; bits `ZBC_HDR_EXT_MASK` (0xFF00) are reserved for extensions:
 
 | Extension | Header flag | Opcodes | Sections |
 |---|---|---|---|
-| `pss` | `ZBC_HDR_EXT_PSS` (0x0100) | 0x80–0xBF: `SELECT` 0x80, `SCOPE_ENTER` 0x81, `SOLVE_NODE` 0x82, `COV_SAMPLE` 0x83, `EXEC_SET` 0x84, `EXEC_GET` 0x85, `LD_COMP` 0x86, `ST_COMP` 0x87, `EXEC_CTX` 0x88 | `ACT`, `COMP`, `EXEC`, `EVENT`, `MEMMAP`, `COVG` |
+| `pss` | `ZBC_HDR_EXT_PSS` (0x0100) | 0x80–0xBF: `SELECT` 0x80, `SCOPE_ENTER` 0x81, `SOLVE_NODE` 0x82, `COV_SAMPLE` 0x83, `EXEC_SET` 0x84, `EXEC_GET` 0x85, `LD_COMP` 0x86, `ST_COMP` 0x87, `EXEC_CTX` 0x88, `COMP_GET` 0x89 | `ACT`, `COMP`, `EXEC`, `EVENT`, `MEMMAP`, `COVG` |
 
 0xC0–0xFF is for the next front end. A loader **refuses** an image that sets an
 extension bit it does not implement, and one with an opcode in an extension's
