@@ -659,3 +659,139 @@ def test_a_scenarios_strings_and_collections_are_copied_and_freed():
     assert (heap.live, heap.bytes) == (live, size)
     run_sync(t.call(root, "get"))                     # a temporary copy
     assert (heap.live, heap.bytes) == (live, size)
+
+
+# -- contexts: a function call names its scenario and executor ------------------ #
+
+def _on_executor(vm, ex):
+    """``C::who``: its executor; and ``W`` moves to executor ``ex`` first."""
+    m = vm.model
+    who = next(c for c in m.coros if c.name == "C::get")
+    who.code = [Instr(Op.EXEC_GET, args=(0,)), Instr(Op.RET, (0,))]
+    w = next(c for c in m.coros if c.name == "W")
+    w.code = [Instr(Op.CONST, args=(0,), imm=ex),
+              Instr(Op.EXEC_SET, args=(0,))] + w.code
+
+
+def test_a_context_names_the_scenario_and_the_executor():
+    vm, t, root, _ = _scenarios()
+    _on_executor(vm, 3)
+    a, b = t.call(t.new("W", root)), t.call(t.new("W", root))
+    assert a.run().status == b.run().status == REQS
+    qa, qb = a.take(), b.take()
+    assert qa.ctx and qb.ctx and qa.ctx != qb.ctx
+    assert qa.ctx == a.context(3) != a.context()
+    assert t.is_live(qa.ctx) and not t.is_live(0)
+    for start in (lambda n, c: t.call(root, n, ctx=c),
+                  lambda n, c: t.start_function(f"C::{n}", ctx=c)):
+        assert run_sync(start("get", qa.ctx)) == 3
+        assert run_sync(start("get", b.context())) == NO_EXECUTOR
+        f = start("bump", qb.ctx)
+        assert f.root.cobj is b.root.cobj and f.scenario is b
+        f.end()
+    f = t.call(root, "bump", ctx=qb.ctx)
+    assert f.run().status == REQS
+    q = f.take()                      # its requests are the scenario's too
+    assert q.args == [81] and q.ctx == qb.ctx
+    # b ends, and f goes on in it: its tree and contexts are there until f ends
+    b.complete(qb.req_id, 0)
+    assert b.run().status == DONE and t.is_live(qb.ctx)
+    f.complete(q.req_id, 0)
+    assert f.run().status == DONE and not t.is_live(qb.ctx)
+    # never another scenario, though only a is live now
+    with pytest.raises(HostStateError,
+                       match=rf"C::bump: the scenario its context names \(call "
+                             rf"{b.id}\) has ended"):
+        t.call(root, "bump", ctx=qb.ctx)
+    for bad in (7, 999 << 32):
+        assert not t.is_live(bad)
+        with pytest.raises(HostStateError, match="is not a context"):
+            t.call(root, "bump", ctx=bad)
+    with pytest.raises(HostStateError, match="takes none"):
+        t.call(t.new("W", root), ctx=qa.ctx)
+    assert t.calls == [a]
+
+
+def test_a_null_context_inside_a_handler_is_the_requests():
+    # both ways a handler is called: from the sync loop for a blocking
+    # import, on the call's own thread for a non-blocking one
+    vm, t, root, _ = _scenarios()
+    _on_executor(vm, 3)
+    got = []
+
+    def ext(q):
+        if not got:                   # b starts while a's import is served
+            got.append(None)
+            run_sync(t.call(t.new("W", root)))
+        got.append((q.ctx, run_sync(t.call(root, "get"))))
+        f = t.call(root, "bump")
+        got.append(t.calls[0] is f.scenario or f.scenario.id)
+        f.end()
+        return 0
+
+    t.link("p", ext)
+    a = t.call(t.new("W", root))
+    run_sync(a)
+    b = a.id + 1
+    assert got[1:] == [(b << 32 | 4, 3), b, (a.context(3), 3), True]
+
+    got.clear()
+
+    def cfg(q):
+        f = t.call(root, "get")
+        got.append((f.scenario, f.root.cobj is f.scenario.root.cobj, q.ctx))
+        f.end()
+        return 0
+
+    t.link("p", lambda q: 0)
+    t.link("q", cfg)
+    x, y = t.call(t.new("A", root)), t.call(t.new("A", root))
+    run_sync(y), run_sync(x)
+    assert got == [(y, True, y.context()), (x, True, x.context())]
+    assert t.serving == [] and t.calls == []
+
+
+def test_a_null_context_inside_a_function_on_its_own_copy_is_that_copy():
+    vm, t, root, _ = _scenarios()
+    trees = []
+
+    def ext(q):
+        if len(trees) < 2:
+            f = t.call(root, "bump")
+            trees.append(f.root.cobj)
+            run_sync(f)
+        return 0
+
+    t.link("p", ext)
+    f = t.call(root, "bump")
+    tree = f.root.cobj
+    # 80, then 90 and 100 from the calls inside
+    assert run_sync(f) == 100 and trees == [tree, tree]
+    assert vm.cobj.get_field(0) == 70 and not t._private
+
+
+def test_a_context_with_share_tree_gives_only_the_executor():
+    vm, t, root, _ = _scenarios()
+    _on_executor(vm, 3)
+    t.share_tree = True
+    a, b = t.call(t.new("W", root)), t.call(t.new("W", root))
+    f = t.call(root, "get", ctx=a.context(3))
+    assert f.root.cobj is vm.cobj and run_sync(f) == 3
+    a.end()
+    with pytest.raises(HostStateError, match="has ended"):
+        t.call(root, "get", ctx=a.context(3))
+    b.end()
+
+
+def test_the_shim_passes_a_context_on():
+    from zuspec.be.bc.share.py import pssvm_dpi_shim as shim
+    vm, t, root, _ = _scenarios()
+    a, b = t.call(t.new("W", root)), t.call(t.new("W", root))
+    inst = ns(id=0, type_qname="C")
+    eng = shim.Engine()
+    eng.session = ns(vm=vm, model=vm.model, seed=0, instance=lambda p: inst)
+    assert eng.call_start("C::bump") == 0 and "null context" in eng.error(0)
+    h = eng.call_start("C::bump", "", b.context())
+    assert h and eng.calls[h].scenario is b
+    assert eng.call_start("W", "", b.context()) == 0
+    assert "takes none" in eng.error(0)

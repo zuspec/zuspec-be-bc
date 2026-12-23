@@ -317,7 +317,7 @@ class Engine:
     def push_arg(self, v: int) -> None:
         self.args.append(_u64(v))
 
-    def call_start(self, entry: str, comp_path: str = "") -> int:
+    def call_start(self, entry: str, comp_path: str = "", ctx: int = 0) -> int:
         """Start function ``entry`` (``comp::f`` or plain ``f``) on the
         instance at ``comp_path`` ("" = the root) with the pushed args.
         An action entry (``pss_top::A``), or "" for the image's own entry,
@@ -325,8 +325,9 @@ class Engine:
         lifecycle"): on its own object and a private copy of the tree, with
         the ``exec run_start`` and ``run_end`` blocks around it, as the C
         engine's ``zbrt_call_start`` does; the pushed args are an exported
-        action's parameters. A function runs on the one live scenario's
-        tree, or with none on a copy (``CallTable.function_tree``)."""
+        action's parameters. A function runs in the scenario and on the
+        executor context ``ctx`` names (0: null; ``CallTable.function_tree``);
+        an action takes none."""
         from zuspec.be.bc.interp.host import HostCall
         args, self.args = self.args, []
         try:
@@ -338,6 +339,10 @@ class Engine:
                 e = next((x for x in s.model.entries.values()
                           if x.kind == "action" and x.qname == entry), None)
             if entry == "" or (e is not None and e.kind == "action"):
+                if ctx:
+                    raise ValueError(f"{entry or '<entry>'} is an action: "
+                                     f"starting it creates a context, it "
+                                     f"takes none")
                 coro = s.model.entry_coro if entry == "" else e.coro
                 vm, t = s.vm, self._table()
                 cobj = t.private_tree()
@@ -361,7 +366,8 @@ class Engine:
             vm, t = s.vm, self._table()
             frame = t.home.new_frame(s.model.coros[e.coro], seed=s.seed,
                                      obj=vm._new_obj(e.coro))
-            frame.cobj, scenario = t.function_tree(entry)
+            frame.cobj, scenario, frame.executor = t.function_tree(
+                entry, ctx)
             vm.set_comp(frame, inst.id)
             frame.args = list(args)
             call = HostCall(vm, frame, construct=False, scenario=scenario)

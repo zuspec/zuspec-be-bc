@@ -627,10 +627,26 @@ A `null` context means, in this order:
 | with none running | a temporary copy of the initial tree, dropped when the call ends |
 
 A context whose scenario has ended is an error, never another scenario; the
-host can ask first whether one is live. The LRM covers neither `null` nor
+host can ask first whether one is live. A call into a scenario may outlast
+its action (a handler still waiting on an import): the tree is kept until
+that call ends, and the scenario's contexts work until then too. The LRM covers neither `null` nor
 several scenarios on one bench; these rules are ours.
 
 - **An exported action takes no context:** starting it creates one.
+- **A function called with none running** has contexts too, for its temporary
+  tree: what is called from inside its requests runs on that tree. The
+  requests of construction carry none (0): a function its handler calls runs
+  on the tree under construction.
+- **`share_tree` on:** a context gives only the executor; every call runs on
+  the initial tree.
+- **The value** is `call_id << 32 | (executor + 1)`, with the low half 0 for
+  no executor: call ids are not reused, so neither are contexts. Hosts must
+  not take it apart.
+- **On pyvm** (the C engine does not have contexts yet):
+  `CallTable.call`/`start_function(..., ctx=0)`, `Request.ctx`,
+  `HostCall.context(executor)`, `CallTable.is_live(ctx)`. "Inside" is known
+  for a handler or provider the engine or a sync loop calls; a host that
+  serves `take()`'s requests itself passes `Request.ctx`.
 - **A request carries the context** of the thread that made it, so a host
   can tell which scenario and executor an import or bus access belongs to.
 - **Access order** is kept per scenario and executor.
@@ -660,8 +676,8 @@ has.)
   nothing: it does not touch a scenario's pools, resources or solve. With
   one scenario live, made but not yet started included, it runs on that
   scenario's tree; with none, on a temporary copy of the initial tree; with
-  several, it is refused with an error that lists them (a call cannot name
-  one until contexts exist).
+  several, it is refused with an error that lists them. That is a null
+  context; on pyvm a call can also name its scenario ([Contexts](#contexts)).
 - **Calls interact only within a scenario**, through its component state and
   channels. A copy is freed when its scenario and every function call on it
   have ended.
@@ -1020,7 +1036,7 @@ zuspec-rt-eng; the SV C variant reaches the same calls through `zbrt_dpi.c`
 In pyvm the seam is a Python object per call: `run()` returns the status
 (`REQS` and the others above), `take() -> Optional[Request]` gives each new
 request and `complete(req_id, value=None)` answers one; `Request` carries
-`req_id`, `api`, `fn`, `thread` and `executor`. Memory providers and import
+`req_id`, `api`, `fn`, `thread`, `executor` and `ctx`. Memory providers and import
 providers are handlers of the `mem` API and the user APIs; the existing `Memory` and `ImportProvider`
 become the sync loop's default answers, so a run with no host is unchanged
 (T-G1).

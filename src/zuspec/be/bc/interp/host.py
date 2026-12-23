@@ -108,6 +108,10 @@ class Request:
     fn: int = 0
     thread: int = 0
     executor: int = NO_EXECUTOR
+    #: that executor in the scenario the request belongs to (host-abi.md
+    #: "Contexts"): what a host gives a function call back; 0 for one that
+    #: construction makes
+    ctx: int = 0
     #: API mem: "r" or "w", byte address, size in bytes, write data, register
     kind: str = ""
     addr: int = 0
@@ -235,7 +239,8 @@ class HostCall:
     a scenario; ``scenario`` is the traversal whose tree a function call
     shares (:meth:`CallTable.function_tree`): a channel put by one wakes
     the other at its next :meth:`run`, and the call ends in ERROR if the
-    scenario does."""
+    scenario does. A function call with none has a temporary tree of its
+    own, and a function called into it names it as its ``scenario``."""
 
     def __init__(self, vm, root, on_notify: Optional[Callable] = None,
                  seed: int = 0, construct: bool = True,
@@ -296,6 +301,20 @@ class HostCall:
         self._done_fns: List[Callable] = []
         self.over = False
         self.sched = None          # set when the call starts (_main)
+
+    @property
+    def owner(self) -> "HostCall":
+        """The call whose tree this one runs on, which its contexts name:
+        the scenario, or a function's call on a tree of its own."""
+        return self if self.scenario is None else self.scenario
+
+    def context(self, executor: Optional[int] = None) -> int:
+        """The context of ``executor`` (an EXEC id; default: the image's
+        default one) in this call's scenario (host-abi.md "Contexts"):
+        opaque to a host, never 0, never reused."""
+        if executor is None:
+            executor = self.table.home.default_executor
+        return self.owner.id << 32 | (executor + 1) & 0xFFFFFFFF
 
     # -- the host's side -------------------------------------------------- #
 
@@ -519,11 +538,12 @@ class HostCall:
 
     def start_function(self, entry, args=(), comp: int = 0):
         """Start exported function ``entry`` (a symbol or coroutine index)
-        on this call's tree, as a call of its own: an interrupt handler the
-        host calls (host-abi.md "Concurrent calls"). :func:`run_sync` and
-        :func:`run_calls` driving this call drive it too."""
-        return calls_of(self.vm).start_function(entry, args, comp=comp,
-                                                seed=self.seed)
+        on this call's tree and the default executor, as a call of its own:
+        an interrupt handler the host calls (host-abi.md "Concurrent
+        calls"). :func:`run_sync` and :func:`run_calls` driving this call
+        drive it too."""
+        return calls_of(self.vm).start_function(
+            entry, args, comp=comp, seed=self.seed, ctx=self.context())
 
     # -- the VM's side (on the call's thread) ----------------------------- #
 
@@ -729,12 +749,17 @@ class HostCall:
             rid = (rid + 1) & 0xFFFFFFFF
         self._next_id = (rid + 1) & 0xFFFFFFFF
         r.req_id = rid
-        r.thread = frame.id
-        r.executor = getattr(frame, "executor", NO_EXECUTOR)
-        r.stim_id = getattr(frame, "stim", "") or ""
+        self._made_by(r, frame)
         ids[rid] = (r, frame)
         self._new.append(r)
         return PARKED
+
+    def _made_by(self, r: Request, frame) -> None:
+        """Who made request ``r``: thread, executor, context, stimulus."""
+        r.thread = frame.id
+        r.executor = getattr(frame, "executor", NO_EXECUTOR)
+        r.ctx = 0 if self._constructing else self.context(r.executor)
+        r.stim_id = getattr(frame, "stim", "") or ""
 
     def access(self, frame, ins, kind: str, addr: int, size: int,
                data: Optional[int] = None):
@@ -760,9 +785,12 @@ class HostCall:
             if h is not None:
                 # linked: called here and now, no request (host-abi.md
                 # "Linking"); its error is raised at the import
-                r.thread = frame.id
-                r.stim_id = getattr(frame, "stim", "") or ""
-                v = t.invoke(h, r)
+                self._made_by(r, frame)
+                t.serving.append((self, r, threading.get_ident()))
+                try:
+                    v = t.invoke(h, r)
+                finally:
+                    t.serving.pop()
                 if v is DEFER:
                     raise VMError(f"the handler linked for import {r.name} "
                                   f"deferred a non-blocking call")
@@ -831,7 +859,8 @@ class CallTable:
         self.share_tree = False
         #: function calls :meth:`start_function` made, not yet adopted
         self.adopt: List[HostCall] = []
-        #: (call, request, host thread) a sync loop is serving, innermost last
+        #: (call, request, host thread) a handler is serving now, innermost
+        #: last: a null context there is the request's (:meth:`function_tree`)
         self.serving: List[tuple] = []
         #: the traversal whose root-frame state (``_TRAVERSAL_STATE``) the
         #: VM holds now (None: unknown; a call's construction clears it)
@@ -878,27 +907,64 @@ class CallTable:
             self._private.remove(id(tree))
             self.vm.model.components.free_obj(tree, self.vm.heap)
 
-    def function_tree(self, name: str):
-        """The tree function call ``name`` runs on, and the scenario it
-        belongs to (host-abi.md "Contexts", a null context): the one live
-        scenario's; with none, a private copy of the initial tree; with
-        several, an error that lists them. A traversal is live from when it
-        is made until it is over. A handler construction calls runs on the
-        tree under construction; with ``share_tree``, every function runs on
-        the initial tree."""
-        if self.running and self.running[-1]._constructing:
-            return self.running[-1].root.cobj, None
+    def _in_context(self, ctx: int) -> List[HostCall]:
+        """The calls not over on the tree context ``ctx`` names."""
+        cid = ctx >> 32
+        return [c for c in self.calls if c.owner.id == cid and not c.over]
+
+    def is_live(self, ctx: int) -> bool:
+        """``ctx`` can be called into: its scenario, or a function call into
+        that, has not ended. False for 0 and for what is no context."""
+        return bool(ctx) and bool(self._in_context(ctx))
+
+    def _serving_ctx(self) -> int:
+        """The context of the request this host thread is serving (0:
+        none)."""
+        me = threading.get_ident()
+        for _, q, thread in reversed(self.serving):
+            if thread == me:
+                return q.ctx
+        return 0
+
+    def function_tree(self, name: str, ctx: int = 0):
+        """The tree function call ``name`` runs on, the call it belongs to
+        (``HostCall.scenario``; None: neither) and the executor it starts
+        on, for context ``ctx`` (host-abi.md "Contexts"): that scenario's,
+        or an error if it has ended. For a null one (0): from inside a
+        handler, the context of the request it serves; else the one live
+        scenario's, on the default executor; with none, a private copy of
+        the initial tree; with several, an error that lists them. A
+        traversal is live from when it is made until it is over. A handler
+        construction calls runs on the tree under construction; with
+        ``share_tree``, every function runs on the initial tree."""
+        default = self.home.default_executor
+        if not ctx:
+            if self.running and self.running[-1]._constructing:
+                return self.running[-1].root.cobj, None, default
+            ctx = self._serving_ctx()
+        if ctx:
+            calls = self._in_context(ctx)
+            if not calls:
+                cid = ctx >> 32
+                raise HostStateError(
+                    f"function {name}: the scenario its context names (call "
+                    f"{cid}) has ended" if 0 < cid < self.next_call else
+                    f"function {name}: 0x{ctx:x} is not a context")
+            executor = (ctx - 1) & 0xFFFFFFFF
+            if self.share_tree:
+                return self.initial(), None, executor
+            return calls[0].root.cobj, calls[0].owner, executor
         if self.share_tree:
-            return self.initial(), None
+            return self.initial(), None, default
         live = [c for c in self.calls if c.traversal and not c.over]
         if len(live) > 1:
             raise HostStateError(
-                f"function {name}: several scenarios are live, and the call "
-                f"does not say which it is for: "
+                f"function {name}: several scenarios are live, and a null "
+                f"context does not say which it is for: "
                 f"{', '.join(f'{c.name} (call {c.id})' for c in live)}")
         if live:
-            return live[0].root.cobj, live[0]
-        return self.private_tree(), None
+            return live[0].root.cobj, live[0], default
+        return self.private_tree(), None, default
 
     def restore(self) -> None:
         """The innermost running call goes on: the VM is its again."""
@@ -924,18 +990,20 @@ class CallTable:
     # -- function calls ------------------------------------------------- #
 
     def start_function(self, entry, args=(), comp: int = 0, seed: int = 0,
-                       on_notify: Optional[Callable] = None) -> HostCall:
+                       on_notify: Optional[Callable] = None,
+                       ctx: int = 0) -> HostCall:
         """Start exported function ``entry`` (a function ENTRY's symbol, its
         unqualified name, or a coroutine index) in component instance
-        ``comp`` of the live scenario's tree (:meth:`function_tree`), as a
-        call of its own: an interrupt handler, which may make blocking
+        ``comp`` of the tree context ``ctx`` names (0: null;
+        :meth:`function_tree`), as a call of its own: an interrupt handler, which may make blocking
         imports while the scenario waits. The next :func:`run_sync` or :func:`run_calls` loop
         on this VM adopts and drives it; another host runs it itself."""
         vm = self.vm
         coro = _function_coro(vm.model, entry)
         frame = self.home.new_frame(vm.model.coros[coro], seed=seed,
                                     obj=vm._new_obj(coro))
-        frame.cobj, scenario = self.function_tree(frame.coro.name)
+        frame.cobj, scenario, frame.executor = self.function_tree(
+            frame.coro.name, ctx)
         if frame.cobj is not None:
             vm.set_comp(frame, comp)
         frame.args = list(args)
@@ -976,15 +1044,16 @@ class CallTable:
         what it frees. A released handle is refused wherever it is used."""
         self.handles.release(h)
 
-    def call(self, obj: int, method: str = "", args=(), seed: int = 0) -> HostCall:
+    def call(self, obj: int, method: str = "", args=(), seed: int = 0,
+             ctx: int = 0) -> HostCall:
         """``pssvm_call``: a call keyed by object: a traversal of action
         object ``obj`` (``method`` "" or its action), or function
         ``method`` of component ``obj``. A traversal is a scenario on a
         private copy of the tree, with its ``exec run_start`` and
-        ``run_end`` blocks around it; a function runs on the live
-        scenario's (:meth:`function_tree`). The call runs at its first
+        ``run_end`` blocks around it, and takes no context; a function runs
+        in the one ``ctx`` names (0: null; :meth:`function_tree`). The call runs at its first
         ``run`` (or :meth:`step`)."""
-        return self.handles.call(obj, method, args, seed)
+        return self.handles.call(obj, method, args, seed, ctx)
 
     def field(self, obj: int, name: str) -> int:
         """Field ``name`` of action object ``obj``, once no call on it runs

@@ -244,7 +244,8 @@ class Handles:
 
     # -- calls ------------------------------------------------------------ #
 
-    def call(self, obj: int, method: str = "", args=(), seed: int = 0):
+    def call(self, obj: int, method: str = "", args=(), seed: int = 0,
+             ctx: int = 0):
         from .host import HostCall
         o = self.get(obj)
         vm = self.t.vm
@@ -255,6 +256,9 @@ class Handles:
                                 f"traversed, it has no method '{method}'")
             if o.call is not None and not o.call.over:
                 raise self._err(f"handle {obj}: a call already runs on it")
+            if ctx:
+                raise self._err(f"handle {obj} is an {o.describe()}: starting "
+                                f"it creates a context, it takes none")
             # a scenario of its own: a private copy of the initial tree
             cobj = self.t.private_tree()
             try:
@@ -274,8 +278,8 @@ class Handles:
                             f"arguments, not {len(args)}")
         frame = self.t.home.new_frame(model.coros[e.coro], seed=seed,
                                       obj=vm._new_obj(e.coro))
-        frame.cobj, scenario = self.t.function_tree(
-            f"{o.type}::{method}" if e.comp_type is not None else method)
+        frame.cobj, scenario, frame.executor = self.t.function_tree(
+            f"{o.type}::{method}" if e.comp_type is not None else method, ctx)
         vm.set_comp(frame, comp)
         frame.args = list(args)
         return HostCall(vm, frame, seed=seed, construct=False,
