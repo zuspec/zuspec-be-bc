@@ -3037,6 +3037,8 @@ def _call_type(ctx: CoroCtx, e) -> T:
         if t is None:
             raise PssSemanticError("put() returns no value", loc=_loc(e))
         return ch.elem if t == "elem" else t
+    if _context_of(ctx, e.func) is not None:
+        return CHANDLE
     xh = _exec_handle(ctx, e.func)
     if xh is not None:
         fn = _exec_handle_fns(ctx, e, *xh)[0][2]
@@ -3099,6 +3101,9 @@ def _call(ctx: CoroCtx, e) -> Tuple[Optional[int], Optional[T]]:
     ch = _channel(ctx, e.func)
     if ch is not None:
         return _channel_call(ctx, ch, e)
+    of = _context_of(ctx, e.func)
+    if of is not None:
+        return _get_context(ctx, e, of), CHANDLE
     xh = _exec_handle(ctx, e.func)
     if xh is not None:
         return _exec_handle_call(ctx, e, *xh)
@@ -4771,6 +4776,61 @@ def _exec_handle(ctx: CoroCtx, func) -> Optional[Tuple[str, T]]:
     if t is None or isinstance(t, StructT) or t.kind != "exec" or not t.name:
         return None
     return name, t
+
+
+def _context_of(ctx: CoroCtx, func) -> Optional[Union[str, CompCtx]]:
+    """If *func* is an executor's built-in ``get_context`` (21.7.1.1.1): the
+    executor's instance when *func* names one (``comp.core.get_context``, or
+    ``get_context`` in an executor's own function), else "ref", for the value
+    of an executor reference (``executor().get_context``). None: it is not."""
+    if not (isinstance(func, E.ExprAttribute) and func.attr == "get_context"):
+        return None
+    comps = getattr(ctx.lowerer, "comps", None)
+    inst = _comp_inst(ctx, func.value)
+    if inst is not None:
+        if (not comps.is_a(inst.type_qname, _EXECUTOR_BASE)
+                or _lookup_function(ctx, func.attr, "path", inst) is not None):
+            return None                         # a function of the user's
+        return inst
+    if isinstance(func.value, E.TypeExprRefSelf):
+        return None
+    try:
+        t = type_of(ctx, func.value)
+    except LoweringError:
+        return None                             # reported as any other call
+    return "ref" if getattr(t, "kind", None) == "exec" else None
+
+
+def _get_context(ctx: CoroCtx, e, of: Union[str, CompCtx]) -> int:
+    """``x.get_context()``: the context of executor ``x`` in the scenario that
+    asks, as a chandle (host-abi.md "Contexts"). There is no scenario while
+    the model is built or solved, so it is refused there, as a target
+    function is."""
+    if e.args:
+        raise PssSemanticError("get_context() takes no arguments", loc=_loc(e))
+    if proc_state(ctx).exec_kind in ("pre_solve", "post_solve", "init", "init_down",
+                                     "init_up"):
+        raise PssSemanticError("get_context() is a target function: it may not be "
+                               "called while the model is built or solved "
+                               "(21.7.1.1.1)", loc=_loc(e))
+    if of == "ref":
+        x = ev(ctx, e.func.value)[0]
+        if not (isinstance(e.func.value, E.ExprCall)
+                and _call_name(e.func.value.func)[0] == "executor"):
+            brz = ctx.emit(Op.BRZ, (_op(ctx, Op.CMP_EQ, x,
+                                        _const(ctx, 0xFFFFFFFF)), 0))
+            _runtime_error(ctx, "get_context() of a null executor reference")
+            _patch(ctx, brz, len(ctx.code))
+    else:
+        frame = _frame_instance(ctx, e, "get_context() of an executor instance")
+        rows = [i.id for i in exec_rows(ctx.lowerer)]
+        if frame is None or frame.id + of.inst not in rows:
+            raise LoweringError("get_context() of an executor instance bc cannot "
+                                "resolve here", loc=_loc(e))
+        x = _const(ctx, rows.index(frame.id + of.inst))
+    rd = ctx.new_reg()
+    ctx.emit(Op.EXEC_CTX, (rd, x), src_ref=ctx.cur_src_ref)
+    return rd
 
 
 def _exec_handle_fns(ctx: CoroCtx, e, name: str, t: T) -> list:

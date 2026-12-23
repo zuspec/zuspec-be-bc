@@ -515,8 +515,8 @@ loaded, `zsp_rt_bc_engines`), `pssvm_dbg_wait`, `pssvm_runner`, module
   `post_solve`, which run on none. A function the host calls (`call_start`,
   `call_obj`) is called on the root's context, the handle `create()`
   returns (also the engine API for exported actions), and runs on it.
-  Other executors' contexts (`get_context()`, LRM 21.7.1.1.1) are to
-  come.
+  Any executor's context is `get_context()` in PSS (LRM 21.7.1.1.1); see
+  "Contexts".
 - `EVENT` (33): one `zbc_evtent` per host-fed source, `{path, kind, width,
   flags, count, head, buf, depth}`: every scalar `channel_c` instance, in slot
   order, `kind` 2 (`chan`, the notify kind that feeds it), `width`/`flags` bit
@@ -640,6 +640,12 @@ several scenarios on one bench; these rules are ours.
   on the tree under construction.
 - **`share_tree` on:** a context gives only the executor; every call runs on
   the initial tree.
+- **In PSS,** `get_context()` works on `executor()`, on an executor
+  reference and on an executor instance (`comp.core.get_context()`): it is
+  that executor's context in the scenario that asks, so for `executor()` the
+  one the thread's own requests carry. The opcode is `EXEC_CTX`. As a target
+  function it is refused in solve code and construction; a null reference is
+  a run-time error.
 - **The value** is `call_id << 32 | (executor + 1)`, with the low half 0 for
   no executor: call ids are not reused, so neither are contexts. Hosts must
   not take it apart.

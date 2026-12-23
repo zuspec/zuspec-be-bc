@@ -316,6 +316,11 @@ class HostCall:
             executor = self.table.home.default_executor
         return self.owner.id << 32 | (executor + 1) & 0xFFFFFFFF
 
+    def context_of(self, executor: int) -> int:
+        """The context a request made now on ``executor`` carries, and what
+        ``get_context()`` returns in PSS: 0 (null) in construction."""
+        return 0 if self._constructing else self.context(executor)
+
     # -- the host's side -------------------------------------------------- #
 
     def run(self) -> Request:
@@ -758,7 +763,7 @@ class HostCall:
         """Who made request ``r``: thread, executor, context, stimulus."""
         r.thread = frame.id
         r.executor = getattr(frame, "executor", NO_EXECUTOR)
-        r.ctx = 0 if self._constructing else self.context(r.executor)
+        r.ctx = self.context_of(r.executor)
         r.stim_id = getattr(frame, "stim", "") or ""
 
     def access(self, frame, ins, kind: str, addr: int, size: int,

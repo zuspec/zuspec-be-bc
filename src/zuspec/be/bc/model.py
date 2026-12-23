@@ -152,6 +152,10 @@ class Op(enum.IntEnum):
     # P1.5, component attributes:
     LD_COMP = 0x86     # arg0 = rd; arg1 = component-object slot, from the frame's instance
     ST_COMP = 0x87     # arg0 = rs; arg1 = component-object slot, from the frame's instance
+    #: arg0 = rd; arg1 = rs: rd = the context (``executor_base_c::get_context``,
+    #: 21.7.1.1.1) of the executor rs holds (an EXEC row id) in the scenario
+    #: the frame runs in; 0 in a run no host call made, and in construction
+    EXEC_CTX = 0x88
 
 
 #: Orchestration-tier opcodes (the suspend-capable / scheduler-driving ops).
@@ -159,7 +163,7 @@ ORCH_OPS = frozenset({
     Op.SPAWN, Op.INVOKE, Op.PAR, Op.JOIN, Op.WAIT,
     Op.SELECT, Op.SOLVE, Op.BIND, Op.YIELD, Op.IMPORT,
     Op.SCOPE_ENTER, Op.SOLVE_NODE, Op.CALL, Op.SOLVE_GET, Op.SOLVE_PIN,
-    Op.COV_SAMPLE, Op.EXEC_SET, Op.EXEC_GET,
+    Op.COV_SAMPLE, Op.EXEC_SET, Op.EXEC_GET, Op.EXEC_CTX,
 })
 
 #: Ops that unconditionally end an FSM block by suspending (D§4.1, coro_fsm).

@@ -602,6 +602,14 @@ def _op_exec_get(vm, frame, ins):
     return CONTINUE
 
 
+def _op_exec_ctx(vm, frame, ins):
+    """EXEC_CTX: ``args[0]`` = the context of executor ``args[1]``'s value in
+    this frame's scenario (host-abi.md "Contexts"); 0 with no host call."""
+    ex = _get(frame, ins.args[1]) & 0xFFFFFFFF
+    _set(frame, ins.args[0], 0 if vm.host is None else vm.host.context_of(ex))
+    return CONTINUE
+
+
 def _op_heap(vm, frame, ins):
     """HEAP (F6.9c): a heap sub-op on the VM's heap (``heap.exec_heap``)."""
     exec_heap(vm, frame, ins)
@@ -960,6 +968,7 @@ _ORCH = {
     Op.COV_SAMPLE: _op_cov_sample,
     Op.EXEC_SET: _op_exec_set,
     Op.EXEC_GET: _op_exec_get,
+    Op.EXEC_CTX: _op_exec_ctx,
     Op.HEAP: _op_heap,
     # PAR desugars to SPAWN/JOIN at lowering, so the VM never sees a PAR op.
     Op.PAR: _reject("PAR"),

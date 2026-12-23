@@ -18,7 +18,8 @@ U64 = {"kind": "int", "width": 64, "signed": False}
 BOOL = {"kind": "bool", "width": 1, "signed": False}
 
 PSS_OPS = {Op.SELECT, Op.SCOPE_ENTER, Op.SOLVE_NODE, Op.COV_SAMPLE,
-           Op.EXEC_SET, Op.EXEC_GET, Op.LD_COMP, Op.ST_COMP}
+           Op.EXEC_SET, Op.EXEC_GET, Op.LD_COMP, Op.ST_COMP,
+           Op.EXEC_CTX}
 
 
 # --------------------------------------------------------------- profiles

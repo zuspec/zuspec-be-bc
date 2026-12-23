@@ -841,3 +841,17 @@ def test_the_shim_serves_a_request_in_its_context():
     assert eng.serving(0) == ctx
     assert eng.call_start("C::bump") == 0 and "null context" in eng.error(0)
     assert eng.is_live(ctx) == 1 and eng.is_live(0) == 0
+
+
+def test_exec_ctx_is_the_context_the_threads_requests_carry():
+    """``executor().get_context()``: EXEC_CTX of EXEC_GET."""
+    vm, t, root, _ = _scenarios()
+    _on_executor(vm, 3)
+    who = next(c for c in vm.model.coros if c.name == "C::get")
+    who.code = [Instr(Op.EXEC_GET, args=(0,)), Instr(Op.EXEC_CTX, args=(1, 0)),
+                Instr(Op.RET, (1,))]
+    a, b = t.call(t.new("W", root)), t.call(t.new("W", root))
+    assert a.run().status == b.run().status == REQS
+    qa, qb = a.take(), b.take()
+    assert run_sync(t.call(root, "get", ctx=qa.ctx)) == qa.ctx
+    assert run_sync(t.call(root, "get", ctx=qb.ctx)) == qb.ctx != qa.ctx
