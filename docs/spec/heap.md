@@ -14,8 +14,14 @@ object. Their contents live in a heap; a slot holds a handle to them.
 
 - Each engine instance (one `Session`, one SV `zsp_rt_bc`) owns one heap. It
   is created empty with the instance and freed whole at its teardown.
-- It is not per call: a component field of collection type keeps its value
-  across entry calls, like any other component field.
+- It is not per call, but a component field of collection type belongs to a
+  component tree, like any other component field, and each scenario has its
+  own copy of the tree (host-abi.md "Scenario lifecycle"). The copy duplicates
+  every collection and string a component field holds, nested ones too, so a
+  change in one scenario is seen by the function calls into it and by no
+  other scenario. These objects are freed when the scenario and the last call
+  into it have ended. (The C engine shares one tree between its calls until
+  its scenarios overlap; there a field keeps its value across entry calls.)
 - Object kinds:
 
 | Kind | Holds |
