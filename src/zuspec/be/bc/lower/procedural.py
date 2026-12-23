@@ -2645,6 +2645,8 @@ def _default_value(ctx: CoroCtx, t: T, init=None) -> int:
         return _const(ctx, t.items[0][1])
     if t.kind == "string":
         return _const(ctx, ctx.lowerer.intern_string(""))
+    if t.kind == "exec":
+        return _const(ctx, 0xFFFFFFFF)          # null, not executor 0
     return _const(ctx, 0)
 
 
@@ -2752,6 +2754,9 @@ def _assign(ctx: CoroCtx, target, value) -> None:
         if _comp_data(ctx, target) is not None:
             r = _ref_rebase(ctx, r, target, +1)
         _store(ctx, target, r, tt)
+        return
+    if tt.kind == "exec":
+        _store(ctx, target, _eval_for(ctx, value, tt), tt)
         return
     vt = type_of(ctx, value)
     if (tt.is_bool or vt.is_bool or tt.kind == "string" or vt.kind == "string"
@@ -5573,6 +5578,8 @@ def _lower_stmt(ctx: CoroCtx, s) -> None:
             r = _const(ctx, ctx.lowerer.intern_string(""))
         elif t.kind == "compref":
             r = _const(ctx, NULL_REF)
+        elif t.kind == "exec":
+            r = _const(ctx, 0xFFFFFFFF)         # null, not executor 0
         else:
             r = _const(ctx, 0)
         name = s.target.name if isinstance(s.target, E.ExprRefLocal) else None
