@@ -657,8 +657,10 @@ several scenarios on one bench; these rules are ours.
 - **In SV:** `zsp_rt_bc`'s `call_start` and `call_obj` take `ctx` last,
   `zsp_rt_bc_req.ctx` is the request's, and `is_live(ctx)` and
   `serving(ctx)` are those of the C engine, on both variants. A context from
-  before `fresh` stays dead. The SV run loop does not call `serving` yet, so
-  a null context inside a handler there follows the rule for outside.
+  before `fresh` stays dead. `zsp_rt_bc_ctxt` calls `serving` around its
+  `call`, `call_obj`, `start_obj` and `notify`, so "inside" is known for the
+  process that runs the handler, also after time passes. It is not known for
+  a process the handler forks: read `get_context()` before the fork and pass it.
 - **A request carries the context** of the thread that made it, so a host
   can tell which scenario and executor an import or bus access belongs to.
 - **Access order** is kept per scenario and executor.

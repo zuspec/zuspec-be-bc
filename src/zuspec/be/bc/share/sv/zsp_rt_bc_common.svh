@@ -507,8 +507,8 @@
   // `link`ed for its API and executor, else the platform (memory accesses
   // by `access`, imports by `call_import`). An executor multitasks: imports
   // are not ordered, so one thread blocked in an import (an interrupt wait)
-  // never holds up another. Memory accesses of one executor, the inferred
-  // default included, enter its handler in issue order; whether one finishes
+  // never holds up another. Memory accesses of one executor in one scenario,
+  // the inferred default included, enter its handler in issue order; whether one finishes
   // before the next starts is the handler's choice (a simple bus serializes,
   // a pipelined one need not). Accesses with no executor (-1) are unordered.
   //
@@ -518,6 +518,11 @@
   // testbench notifies, and when another call makes progress mid-way
   // (the engine's `progress()`: a function call that puts on a channel and
   // then blocks on an import wakes the traversal waiting on it).
+  //
+  // A function called with no context (0) from the process serving a request
+  // runs in the scenario that made the request, whatever else is running.
+  // A process the handler forks is not that process: read `get_context()` before
+  // forking, and pass it.
   class zsp_rt_bc_ctxt;
     zsp_rt_bc_base        engine;
     zsp_rt_bc_platform_if plat;
@@ -528,15 +533,17 @@
     protected int         n_done[int];
     protected int         n_out[int];
     event                 completed;
-    // Per executor: the next memory-access ticket to hand out, and the one
-    // whose turn it is to enter the handler.
-    protected int         exec_ticket[int];
-    protected int         exec_turn[int];
+    // Per scenario and executor (`exec_key`): the next memory-access ticket
+    // to hand out, and the one whose turn it is to enter the handler. An
+    // entry lives while a ticket waits.
+    protected int         exec_ticket[longint unsigned];
+    protected int         exec_turn[longint unsigned];
     protected event       exec_next;
-    // The request each serving process is inside: which call a task that
-    // PSS called belongs to.
-    protected int         serving_h[process];
-    protected int         serving_rid[process];
+    // The request each serving process is inside: which call and context a
+    // task that PSS called belongs to.
+    protected int              serving_h[process];
+    protected int              serving_rid[process];
+    protected longint unsigned serving_ctx[process];
     // engine.progress() when this loop last looked, and the calls asleep
     // on `notified` (it is asked only while one is: a crossing per yield)
     protected longint     progress_seen = -1;
@@ -549,9 +556,39 @@
       plat   = platform;
     endfunction
 
+    // The context of the request the calling process serves; 0 outside.
+    function longint unsigned get_context();
+      process self_p = process::self();
+      return serving_ctx.exists(self_p) ? serving_ctx[self_p] : 0;
+    endfunction
+
+    // Around an engine call that may be given no context: tell the engine
+    // which one that means here. `leave` undoes it, before time passes.
+    protected function void enter(output longint unsigned c,
+                                  output longint unsigned prev);
+      c    = get_context();
+      prev = (c != 0) ? engine.serving(c) : 0;
+    endfunction
+
+    protected function void leave(longint unsigned c, longint unsigned prev);
+      if (c != 0) void'(engine.serving(prev));
+    endfunction
+
+    // engine.call_obj from this process: the call for `run_call`, 0 if refused.
+    function int start_obj(int obj, string method, longint unsigned args[$],
+                           longint unsigned ctx = 0);
+      longint unsigned c, prev;
+      enter(c, prev);
+      start_obj = engine.call_obj(obj, method, args, ctx);
+      leave(c, prev);
+    endfunction
+
     // A host event (interrupt, channel put) for calls waiting on EVENT.
     function void notify(int kind, int id, longint unsigned value);
+      longint unsigned c, prev;
+      enter(c, prev);
       void'(engine.notify(kind, id, value));
+      leave(c, prev);
       ->notified;
     endfunction
 
@@ -562,29 +599,35 @@
     endfunction
 
     // Run `entry` on the instance at `comp_path` to its end. `ok` = 0 on
-    // an engine error.
+    // an engine error. A function runs in the scenario of `ctx`; an action
+    // takes none.
     task call(string entry, string comp_path, longint unsigned args[$],
-              output longint unsigned ret, output bit ok);
+              output longint unsigned ret, output bit ok,
+              input longint unsigned ctx = 0);
       int h;
+      longint unsigned c, prev;
       engine.set_time(zsp_rt_bc_now_fs());
       plat.time_exp = engine.time_exp();
-      h = engine.call_start(entry, comp_path, args);
+      enter(c, prev);
+      h = engine.call_start(entry, comp_path, args, ctx);
+      leave(c, prev);
       run_call(h, entry, ret, ok);
     endtask
 
     // `call` keyed by handle (engine.new_obj/sub): the traversal of action
     // object `obj` (`method` ""), or function `method` of component `obj`.
     task call_obj(int obj, string method, longint unsigned args[$],
-                  output longint unsigned ret, output bit ok);
+                  output longint unsigned ret, output bit ok,
+                  input longint unsigned ctx = 0);
       int h;
       engine.set_time(zsp_rt_bc_now_fs());
       plat.time_exp = engine.time_exp();
-      h = engine.call_obj(obj, method, args);
+      h = start_obj(obj, method, args, ctx);
       run_call(h, method != "" ? method : $sformatf("handle %0d", obj), ret, ok);
     endtask
 
     // The run loop (design §10.3) of call `h`: a call the caller started
-    // itself (engine.call_obj), e.g. after looking at a refusal (pssvm_pkg
+    // itself (start_obj), e.g. after looking at a refusal (pssvm_pkg
     // call_irq).
     task run_call(int h, string entry, output longint unsigned ret,
                             output bit ok);
@@ -627,11 +670,12 @@
               automatic int ticket = -1;
               engine.request(h, rid, r);
               if (r.api == 0 && r.executor >= 0) begin
-                if (!exec_ticket.exists(r.executor)) begin
-                  exec_ticket[r.executor] = 0;
-                  exec_turn[r.executor]   = 0;
+                automatic longint unsigned k = exec_key(r);
+                if (!exec_ticket.exists(k)) begin
+                  exec_ticket[k] = 0;
+                  exec_turn[k]   = 0;
                 end
-                ticket = exec_ticket[r.executor]++;
+                ticket = exec_ticket[k]++;
               end
               n_out[h]++;
               fork
@@ -700,6 +744,12 @@
       ->notified;
     endfunction
 
+    // Whose accesses `r` keeps its order with: its context names scenario
+    // and executor (0, from construction: the executor alone).
+    protected function longint unsigned exec_key(zsp_rt_bc_req r);
+      return (r.ctx != 0) ? r.ctx : longint'(r.executor + 1);
+    endfunction
+
     // Serve request `r` of call `h` and complete it (unless the call has
     // ended: an error drops its outstanding requests).
     protected task serve(int h, zsp_rt_bc_req r, int ticket);
@@ -709,13 +759,18 @@
       // In issue order into the handler; the next access may enter as soon
       // as this one has (it runs once this process blocks in the handler).
       if (ticket >= 0) begin
-        while (exec_turn[r.executor] != ticket) @(exec_next);
-        exec_turn[r.executor]++;
-        ->exec_next;
+        longint unsigned k = exec_key(r);
+        while (exec_turn[k] != ticket) @(exec_next);
+        exec_turn[k]++;
+        if (exec_turn[k] == exec_ticket[k]) begin
+          exec_ticket.delete(k);
+          exec_turn.delete(k);
+        end else ->exec_next;
       end
       hd = engine.handler(r.api, r.executor);
       serving_h[self_p]   = h;
       serving_rid[self_p] = r.req_id;
+      serving_ctx[self_p] = r.ctx;
       if (hd == null) begin
         plat.stim_id = r.stim_id;
         if (r.api == 0) access(r, v);
@@ -727,6 +782,7 @@
       end
       serving_h.delete(self_p);
       serving_rid.delete(self_p);
+      serving_ctx.delete(self_p);
       if (!n_done.exists(h)) return;
       engine.set_time(zsp_rt_bc_now_fs());
       foreach (r.rets[i]) void'(engine.set_ret(h, r.req_id, i, r.rets[i]));
