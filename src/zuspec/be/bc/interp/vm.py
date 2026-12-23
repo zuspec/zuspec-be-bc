@@ -411,16 +411,16 @@ class VM:
 
     def root_frame(self, coro_index: int, seed: int, obj: Optional[Obj] = None,
                    args: Sequence[int] = (), cobj: Optional[Obj] = None,
-                   hooks=True, pins: Optional[dict] = None,
+                   hooks: bool = True, pins: Optional[dict] = None,
                    comp: int = 0) -> Frame:
         """A frame that runs action (or coroutine) *coro_index* as the root.
         *args*: an exported action's arguments (LRM 20.10, ``export T(bit m)``),
         one per entry parameter (or none: they are solved as usual): each pins the field it names in every solve
         (``arg_bounds``), and the frame becomes the entry (``set_entry``).
         *cobj*: the component tree to run in (None: a new one, constructed
-        when the frame runs, which becomes the VM's). *hooks*: which of the
+        when the frame runs, which becomes the VM's). *hooks*: whether the
         tree's ``exec run_start`` / ``run_end`` blocks run around a root
-        action: True both, "start" or "end" that one, False none. *pins*: a host's field overrides,
+        action. *pins*: a host's field overrides,
         ``{slot: (value, (width, signed))}``, pinned like *args* (a slot
         both name is refused). *comp*: the instance the root action runs in
         (its one candidate's; with several, *pins* holds its ``comp``
@@ -478,7 +478,7 @@ class VM:
         if hooks and comps is not None and getattr(comps, "run_hooks", False) \
                 and self._is_action_entry(coro_index):
             # drained, a root action runs between $run_start and $run_end
-            frame.run_hooks = hooks
+            frame.run_hooks = True
         if self.arg_bounds:
             self.set_entry(frame)
         return frame
@@ -946,12 +946,11 @@ class VM:
         if not getattr(root, "run_hooks", False):
             self._drain_one(root)
             return
-        hooks, root.run_hooks = root.run_hooks, False
+        root.run_hooks = False
         comps = self.model.components
-        if hooks != "end":
-            self._run_hook(comps.run_start_coro, root.cobj)
+        self._run_hook(comps.run_start_coro, root.cobj)
         self._drain_one(root)
-        if root.done and hooks != "start":
+        if root.done:
             self._run_hook(comps.run_end_coro, root.cobj)
 
     def _drain_one(self, root: Frame) -> None:

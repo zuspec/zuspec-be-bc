@@ -110,19 +110,6 @@ class _Listener:
         self.engine.fatal_msg = ev.located
 
 
-class _DoneCall:
-    """A host call with nothing to run: DONE, no value."""
-    result = None
-    over = True
-
-    def run(self):
-        from zuspec.be.bc.interp import host as H
-        return H.Request(H.DONE)
-
-    def end(self) -> None:
-        pass
-
-
 class Engine:
     """pyvm over the host ABI, by int handles. Every method catches: an
     error is a status (``run`` -> -1, ``call_start`` -> 0) and its JSON is
@@ -150,18 +137,13 @@ class Engine:
         self.hooks = {"session": [], "setup": [], "teardown": []}
         self.root_type = None
         self.now_fs = 0
-        #: the tree's ``exec run_start`` blocks ran (F2.5): a simulation
-        #: is one run, they run before its first action and ``$run_end``
-        #: runs the ``exec run_end`` blocks once
-        self.run_started = False
+        #: every call runs on the initial tree (``share_tree``)
+        self.shared = False
         #: bench reports with verdict fail so far (``bench_failed``)
         self.n_bench_fail = 0
         #: the fatal the VM stopped on, located ("": none; ``fatal``)
         self.fatal_msg = ""
         self._listener = _Listener(self)
-        #: call -> (outer call, req_id): started inside that request
-        #: (``call_inside``)
-        self.inside = {}
         #: message() lines for SV, oldest first, each ("<sev><text>", level)
         #: (``message_pop``)
         self.messages = []
@@ -273,7 +255,6 @@ class Engine:
         self.session.construct(root_type)
         self.root_type = root_type
         self.root = root
-        self.run_started = False
 
     def on_message(self, sev: int, level: int, text: str) -> None:
         """A print(), message() or fatal() of the VM (``VM.on_message``)."""
@@ -306,7 +287,6 @@ class Engine:
                 raise RuntimeError("no image loaded")
             s.seed = _u64(seed)
             s.construct(self.root_type)
-            self.run_started = False
             self._reseed()
             return 0
         except Exception as e:
@@ -324,7 +304,6 @@ class Engine:
             for h in list(self.calls):
                 self.call_end(h)
             s.construct(self.root_type)
-            self.run_started = False
             self._reseed()
             dbg = getattr(self, "_dbg", None)
             if dbg is not None:
@@ -342,34 +321,35 @@ class Engine:
         """Start function ``entry`` (``comp::f`` or plain ``f``) on the
         instance at ``comp_path`` ("" = the root) with the pushed args.
         An action entry (``pss_top::A``), or "" for the image's own entry,
-        runs as a root action: on its own object, in the session's tree, as
-        the C engine's ``zbrt_call_start`` does; the pushed args are an
-        exported action's parameters. A simulation is one PSS run: the
-        tree's ``exec run_start`` blocks run before its first action, and
-        entry ``$run_end`` runs its ``exec run_end`` blocks (once; a no-op
-        call without them)."""
+        runs as a root action, a scenario of its own (host-abi.md "Scenario
+        lifecycle"): on its own object and a private copy of the tree, with
+        the ``exec run_start`` and ``run_end`` blocks around it, as the C
+        engine's ``zbrt_call_start`` does; the pushed args are an exported
+        action's parameters. A function runs on the one live scenario's
+        tree, or with none on a copy (``CallTable.function_tree``)."""
         from zuspec.be.bc.interp.host import HostCall
         args, self.args = self.args, []
         try:
             s = self.session
             if s is None:
                 raise RuntimeError("no image loaded")
-            if entry == "$run_end":
-                return self._started(self._run_end(), entry)
             e = s.model.entries.get(entry)
             if e is None:  # an action by its qualified type
                 e = next((x for x in s.model.entries.values()
                           if x.kind == "action" and x.qname == entry), None)
             if entry == "" or (e is not None and e.kind == "action"):
                 coro = s.model.entry_coro if entry == "" else e.coro
-                vm = s.vm
-                # an exported action's args pin the fields it names
-                hooks = "start" if not self.run_started else False
-                self.run_started = True
-                call = HostCall(vm, vm.root_frame(coro, s.seed, args=args,
-                                                  cobj=vm.cobj, hooks=hooks),
-                                seed=s.seed, construct=False)
-                return self._started(call, entry or "<entry>")
+                vm, t = s.vm, self._table()
+                cobj = t.private_tree()
+                try:
+                    # an exported action's args pin the fields it names
+                    frame = vm.root_frame(coro, s.seed, args=args, cobj=cobj)
+                except BaseException:
+                    t.free_tree(cobj)
+                    raise
+                return self._started(HostCall(vm, frame, seed=s.seed,
+                                              construct=False),
+                                     entry or "<entry>")
             inst = s.instance(comp_path)
             if e is None or e.kind != "function":
                 e = s.entry(inst, entry.rpartition("::")[2])
@@ -378,34 +358,17 @@ class Engine:
             if len(args) != len(e.params):
                 raise TypeError(f"{entry} takes {len(e.params)} arguments, "
                                 f"not {len(args)}")
-            vm = s.vm
-            frame = vm.sched.new_frame(s.model.coros[e.coro], seed=s.seed,
-                                       obj=vm._new_obj(e.coro))
-            frame.cobj = vm.cobj
+            vm, t = s.vm, self._table()
+            frame = t.home.new_frame(s.model.coros[e.coro], seed=s.seed,
+                                     obj=vm._new_obj(e.coro))
+            frame.cobj, scenario = t.function_tree(entry)
             vm.set_comp(frame, inst.id)
             frame.args = list(args)
-            call = HostCall(vm, frame, construct=False)
+            call = HostCall(vm, frame, construct=False, scenario=scenario)
         except Exception as e:
             self._fail(0, e)
             return 0
         return self._started(call, entry)
-
-    def _run_end(self):
-        """A call that runs the tree's ``$run_end`` coroutine in the root
-        instance, if a run started and the image has one; else one already
-        DONE."""
-        from zuspec.be.bc.interp.host import HostCall
-        s = self.session
-        coro = s.model.components.run_end_coro \
-            if getattr(s.model, "components", None) is not None else None
-        started, self.run_started = self.run_started, False
-        if coro is None or not started:
-            return _DoneCall()
-        vm = s.vm
-        frame = vm.sched.new_frame(s.model.coros[coro], seed=s.seed)
-        frame.cobj = vm.cobj
-        vm.set_comp(frame, 0)
-        return HostCall(vm, frame, construct=False)
 
     def _started(self, call, entry: str) -> int:
         from zuspec.be.bc.interp.host import calls_of
@@ -433,33 +396,12 @@ class Engine:
         try:
             call = self.calls[h]
             while True:
-                r = self._run_inside(h, call)
+                r = call.run()
                 if r.status == H.REQS and self._collect(h, call) == 0:
                     continue
                 return self._status(h, r)
         except Exception as e:
             return self._fail(h, e)
-
-    def _run_inside(self, h: int, call):
-        """``call.run()``; for a call started inside a request SV serves
-        (``call_inside``), as the sync loops run one: that request is
-        marked served on this thread, so a traversal that would queue
-        behind the call making it ends in ERROR (self-wait)."""
-        inside = self.inside.pop(h, None)
-        if inside is None:
-            return call.run()
-        from zuspec.be.bc.interp.host import calls_of
-        import threading
-        outer, rid = inside
-        oc, q = self.calls.get(outer), self.taken.get(outer, {}).get(rid)
-        if oc is None or q is None or getattr(call, "_thread", 1) is not None:
-            return call.run()
-        t = calls_of(self.session.vm)
-        t.serving.append((oc, q, threading.get_ident()))
-        try:
-            return call.run()
-        finally:
-            t.serving.pop()
 
     def _collect(self, h: int, call) -> int:
         """Take call ``h``'s new requests: those a double mocks are
@@ -576,13 +518,12 @@ class Engine:
         api (0 = mem), executor (-1: none), thread, kind (1 = write), size,
         reg_id (-1: none), fn_id, blocking, has_ret, nret (a struct
         result's field count; 0: a scalar
-        or none), on (0 TIME, 1 EVENT, 2 REQS, 3 TURN: a traversal queued
-        behind the active one)."""
+        or none), on (0 TIME, 1 EVENT, 2 REQS)."""
         r = self._req(h, rid)
         if field == "kind":
             return 1 if r.kind == "w" else 0
         if field == "on":
-            return {"TIME": 0, "EVENT": 1, "REQS": 2, "TURN": 3}.get(r.on, 0)
+            return {"TIME": 0, "EVENT": 1, "REQS": 2}.get(r.on, 0)
         if field == "reg_id":
             return -1 if r.reg_id is None else int(r.reg_id)
         if field == "executor":
@@ -830,6 +771,7 @@ class Engine:
         t = calls_of(s.vm)
         if self._listener not in t.listeners:
             t.add_listener(self._listener)
+        t.share_tree = self.shared       # each construction has a new table
         return t
 
     def new_obj(self, type_name: str, parent: int) -> int:
@@ -1112,12 +1054,11 @@ class Engine:
         vm = getattr(self.session, "vm", None)
         return int(getattr(vm, "progress", 0)) if vm is not None else -1
 
-    def call_inside(self, h: int, outer: int, rid: int) -> int:
-        """Call ``h`` was started inside request ``rid`` of call ``outer``
-        (``_run_inside``)."""
-        if h not in self.calls:
-            return self._fail(0, KeyError(f"no call {h}"))
-        self.inside[h] = (outer, rid)
+    def share_tree(self, on: int) -> int:
+        """While ``on``, every call runs on the initial tree itself, not on
+        a private copy (host-abi.md "Scenario lifecycle"): for a test runner,
+        which reads what its calls wrote. It outlives ``fresh``. 0."""
+        self.shared = bool(on)
         return 0
 
     # -- tests ------------------------------------------------------------- #

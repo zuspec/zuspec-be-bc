@@ -301,7 +301,6 @@ on either.
 | `ZBRT_WAIT` `TIME` | 3 | nothing ready; a timer is the earliest wake (`delay` ticks) | waits `delay` ticks **or** for a completion or notify, whichever is first; `pssvm_set_time`; runs again |
 | `ZBRT_WAIT` `REQS` | 3 | nothing ready, no timer, requests outstanding | waits for a completion, runs again |
 | `ZBRT_WAIT` `EVENT` | 3 | nothing ready or outstanding; threads wait on the host (or on another call) | waits for something it will `zbrt_notify`, or for another call to run, then `zbrt_run` |
-| `ZBRT_WAIT` `TURN` | 3 | never returned: scenarios overlap ([Concurrent calls](#concurrent-calls)). The value stays in `zbrt.h` until the SV run loop drops it | - |
 
 Value 2 (the old `IMPORT`) is unused.
 
@@ -448,7 +447,6 @@ signatures against the table.
 | `link(api, ctx, handler)`, `link_check()`, `handler(api, executor)`, `add_listener(l)` | [Linking](#linking), [Listeners](#listeners) | in `zsp_rt_bc_base` (SV) for both; `link_check` asks `missing_links` |
 | `step(budget)`, `pending()`, `next_time()` | [step and pending](#driving-every-call-step-and-pending) | refused |
 | `fatal()`, `progress()` | [Listeners](#listeners), [Concurrent calls](#concurrent-calls) | "" and -1 |
-| `call_inside(h, outer, rid)` | nothing: [below](#systemverilog-zsp_rt_bc_pkg) | refused |
 
 (`release` is an SV keyword, hence `release_obj`; `new` is the
 constructor, hence `new_obj`.)
@@ -477,12 +475,6 @@ moved since the run loop last looked: the run loop asks after every `run`,
 so a function call that puts on a channel and then blocks on an import
 wakes the traversal waiting in `get()` at the put, not at its own end.
 pyvm counts a run that ends parked on a request as progress (`VM.progress`).
-
-**`call_inside`.** The run loop still records the request each serving
-process is inside, and names a call started from that process (an import
-task calling `ctxt.call`) to the engine with `call_inside`. The engine does
-nothing with it: the new scenario overlaps the one that waits for it. The
-call goes when the SV run loop drops it.
 
 **The PSS face** (`pssvm_pkg`, pssc `share/sv`) imports
 `zsp_rt_bc_pkg`: `pssvm_report`/`pssvm_bench_fail` (to every engine
@@ -604,6 +596,17 @@ no self-wait error, and no `$run_end` entry.
 - **One-time setup** belongs in construction or in the bench: a `run_start`
   that resets the device does so for every scenario, also while another one
   is running.
+
+**`share_tree`: one tree for a test runner.** `zbrt_share_tree(e, on)`, SV
+`engine.share_tree(on)`, pyvm `CallTable.share_tree`; off by default. While
+it is on, every call started runs on the initial tree itself: an action gets
+no copy, and a function runs there whichever scenarios are live. A runner
+that calls set-up, a test and tear-down one after another needs it: the
+test reads what set-up wrote, and pssunit's count of failed checks is a
+component field, which `checks_failed` reads from the initial tree. Without
+it that count is lost with each copy, and a failed check goes unseen. A
+bench that starts scenarios leaves it off. A call already started keeps its
+tree; `fresh` and reload keep the switch.
 
 ### Contexts
 
@@ -1002,7 +1005,6 @@ zuspec-rt-eng; the SV C variant reaches the same calls through `zbrt_dpi.c`
 | `REQS`, a user API | `ops_orch._op_import` → `vm.import_provider.call(fn_id, args)` | `zbrt_take` / `zbrt_complete`; `zbrt_set_host_apis` names the APIs the host serves |
 | `WAIT TIME` | `VM._drain` → `sched.next_timed()` (virtual `now`) | `zbrt_request` `on`=TIME + `delay`; time from `zbrt_set_clock` |
 | `WAIT EVENT` | `VM._drain` → `VMError("deadlock: ...")` | `on`=EVENT; `zbrt_notify` readies it, `zbrt_deadlock` names a deadlock |
-| `WAIT TURN` | none: scenarios overlap | none: scenarios overlap |
 | `STOP` | the stub blocks the VM thread in `VM._run_frame_ev` (debug-stub.md) | `zbrt_stub.c` (`zbrt_dbg_*`); the DPI serves STOP itself |
 | `DONE` | `_drain` returns (`sched.has_work()` false) | `zbrt_run` returns DONE (`zbrt_done`) |
 | `zbrt_construct` | `VM.construct_components` | `zbrt_construct` |

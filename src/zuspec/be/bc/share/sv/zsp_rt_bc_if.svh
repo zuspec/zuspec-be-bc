@@ -40,14 +40,9 @@ interface class zsp_rt_bc_if;
   // then ends in ERROR, and later ones are refused until a new tree is built.
   pure virtual function string fatal();
   // A count that grows whenever a call makes progress (a step that neither
-  // parked nor stuck, a channel put): a call waiting on EVENT or TURN is run
-  // again when it moves. -1: the engine keeps none.
+  // parked nor stuck, a channel put): a call waiting on EVENT is run again
+  // when it moves. -1: the engine keeps none.
   pure virtual function longint progress();
-  // Call `h`, not started yet, was started from inside request `rid` of call
-  // `outer` (the process serving it): a traversal that would queue behind
-  // `outer` then ends in ERROR (self-wait) instead of waiting for ever. 0, or
-  // -1.
-  pure virtual function int call_inside(int h, int outer, int rid);
   // `parent` 0: construct the tree of root component `type_name` and give its
   // handle; else an action object of action `type_name` under component
   // handle `parent`. A handle (> 0), or 0 (`error(0)`).
@@ -56,8 +51,8 @@ interface class zsp_rt_bc_if;
   // (`error(0)`) if none.
   pure virtual function int sub(int parent, string path);
   // A call keyed by handle: the traversal of action object `obj` (`method`
-  // ""), function `method` of component `obj`, or `$run_end` on the root. A
-  // call handle (> 0), or 0 (`error(0)`).
+  // ""), or function `method` of component `obj`. A call handle (> 0), or 0
+  // (`error(0)`).
   pure virtual function int call_obj(int obj, string method, longint unsigned args[$]);
   // Free handle `obj` (the root's frees the tree). 0, or -1 (`error(0)`).
   pure virtual function int release_obj(int obj);
@@ -152,6 +147,11 @@ interface class zsp_rt_bc_if;
   // Build the component tree again (a fresh one for the next test); 0, or -1
   // (`error(0)`).
   pure virtual function int fresh();
+  // For a test runner: while `on`, every call runs on the initial tree
+  // itself, so what set-up writes the test reads and `checks_failed` counts
+  // every call's checks. Off (the default), each action has a private copy.
+  // Calls already started keep their tree. 0, or -1.
+  pure virtual function int share_tree(int on);
   // print()/message()/error()/fatal() text the runs produced, oldest first;
   // "" when none is left; `sev` 0 message, 1 error, 2 fatal, 3 runtime, 4
   // print. An engine that prints its own messages has none.

@@ -43,9 +43,7 @@
   typedef enum int {
     ZSP_RT_BC_WAIT_TIME  = 0,
     ZSP_RT_BC_WAIT_EVENT = 1,
-    ZSP_RT_BC_WAIT_REQS  = 2,   // a completion
-    ZSP_RT_BC_WAIT_TURN  = 3    // a traversal queued behind the active one
-                                // (pyvm; the C engine refuses it at start)
+    ZSP_RT_BC_WAIT_REQS  = 2    // a completion
   } zsp_rt_bc_wait_on_e;
 
   // `pending()` flags.
@@ -512,9 +510,10 @@
   // before the next starts is the handler's choice (a simple bus serializes,
   // a pipelined one need not). Accesses with no executor (-1) are unordered.
   //
-  // A call waiting on EVENT (a channel, a notify) or TURN (a traversal
-  // queued behind the active one) runs again when another call ends, when
-  // the testbench notifies, and when another call makes progress mid-way
+  // Calls overlap: an action started while another runs has its own copy of
+  // the component tree and starts at once. A call waiting on EVENT (a
+  // channel, a notify) runs again when another call ends, when the
+  // testbench notifies, and when another call makes progress mid-way
   // (the engine's `progress()`: a function call that puts on a channel and
   // then blocks on an import wakes the traversal waiting on it).
   class zsp_rt_bc_ctxt;
@@ -532,8 +531,8 @@
     protected int         exec_ticket[int];
     protected int         exec_turn[int];
     protected event       exec_next;
-    // The request each serving process is inside (self-wait: a call that
-    // process starts names it to the engine).
+    // The request each serving process is inside: which call a task that
+    // PSS called belongs to.
     protected int         serving_h[process];
     protected int         serving_rid[process];
     // engine.progress() when this loop last looked, and the calls asleep
@@ -588,7 +587,6 @@
     task run_call(int h, string entry, output longint unsigned ret,
                             output bit ok);
       zsp_rt_bc_req req = new;
-      process self_p = process::self();
       int seen;
       ret = 0;
       ok  = 0;
@@ -596,10 +594,6 @@
         fail(0, entry);
         return;
       end
-      // Started inside a request this process serves: the engine can tell
-      // a traversal that would wait on itself (self-wait).
-      if (serving_h.exists(self_p))
-        void'(engine.call_inside(h, serving_h[self_p], serving_rid[self_p]));
       n_done[h] = 0;
       n_out[h]  = 0;
       forever begin
@@ -660,7 +654,7 @@
                   disable fork;
                 end join
               ZSP_RT_BC_WAIT_REQS: while (n_done[h] == seen) @(completed);
-              // EVENT, and TURN: a notify, another call's end or progress
+              // EVENT: a notify, another call's end or progress
               // (or, with requests out, a completion: the C engine waits on
               // an event while another branch's request is served)
               default: begin
@@ -684,7 +678,7 @@
           default: begin
             fail(h, entry);
             end_call(h);
-            ->notified;     // as at DONE: a queued traversal may start
+            ->notified;     // as at DONE
             return;
           end
         endcase
@@ -692,7 +686,7 @@
     endtask
 
     // A call made progress since the loop last looked: wake the calls
-    // waiting on EVENT or TURN, so they look again. With none waiting the
+    // waiting on EVENT, so they look again. With none waiting the
     // engine is not asked: a call that starts waiting has run after any
     // progress it could have missed.
     protected function void moved();

@@ -24,7 +24,7 @@ on wall-clock time.
 
 import dataclasses as dc
 import heapq
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple
 
 from ..determinism import SeedStream
 from .extern import Obj
@@ -117,9 +117,8 @@ class Frame:
     action: bool = False
     started: bool = False
     #: a root action whose drain runs the tree's $run_start before it and
-    #: $run_end after (ZBC_COMP_F_RUN_HOOKS; VM.root_frame); "start" or
-    #: "end": only that one
-    run_hooks: Union[bool, str] = False
+    #: $run_end after (ZBC_COMP_F_RUN_HOOKS; VM.root_frame)
+    run_hooks: bool = False
     #: CALL: the arguments staged for the next call, this frame's own
     #: arguments, its call depth, and whether it is a called function;
     #: ``results``: what its last CALL's callee staged before its RET (LD_RES)

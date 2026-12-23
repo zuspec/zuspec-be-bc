@@ -312,15 +312,9 @@ METHODS: List[M] = [
     M("progress", "longint", _p(),
       "A count that grows whenever a call makes progress (a step that "
       "neither parked nor stuck, a channel put): a call waiting on EVENT "
-      "or TURN is run again when it moves. -1: the engine keeps none.",
+      "is run again when it moves. -1: the engine keeps none.",
       value="-1",
       py="if (progress_ok) return progress_c;\nsync();\nreturn py.progress();"),
-    M("call_inside", "int", _p("int h", "int outer", "int rid"),
-      "Call `h`, not started yet, was started from inside request `rid` "
-      "of call `outer` (the process serving it): a traversal that would "
-      "queue behind `outer` then ends in ERROR (self-wait) instead of "
-      "waiting for ever. 0, or -1.",
-      refuse="-1"),
     # -- objects (host-abi.md "Objects") ----------------------------------- #
     M("new_obj", "int", _p("string type_name", "int parent"),
       "`parent` 0: construct the tree of root component `type_name` and "
@@ -334,8 +328,8 @@ METHODS: List[M] = [
     M("call_obj", "int", _p("int obj", "string method",
                             "longint unsigned args[$]"),
       "A call keyed by handle: the traversal of action object `obj` "
-      "(`method` \"\"), function `method` of component `obj`, or "
-      "`$run_end` on the root. A call handle (> 0), or 0 (`error(0)`).",
+      "(`method` \"\"), or function `method` of component `obj`. A call "
+      "handle (> 0), or 0 (`error(0)`).",
       refuse="0",
       py="return py.call_obj_at(obj, method, args_tuple(args), t_arg());"),
     M("release_obj", "int", _p("int obj"),
@@ -476,6 +470,12 @@ METHODS: List[M] = [
       "or -1 (`error(0)`).",
       refuse="-1",
       py="drop_all();\nresult_c.delete();\nsync();\nreturn py.fresh();"),
+    M("share_tree", "int", _p("int on"),
+      "For a test runner: while `on`, every call runs on the initial tree "
+      "itself, so what set-up writes the test reads and `checks_failed` "
+      "counts every call's checks. Off (the default), each action has a "
+      "private copy. Calls already started keep their tree. 0, or -1.",
+      refuse="-1"),
     M("message_next", "string", _p("output int sev"),
       "print()/message()/error()/fatal() text the runs produced, oldest "
       "first; \"\" when none is left; `sev` 0 message, 1 error, 2 fatal, 3 "

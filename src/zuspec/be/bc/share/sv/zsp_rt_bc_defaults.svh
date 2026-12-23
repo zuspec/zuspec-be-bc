@@ -56,10 +56,6 @@
     virtual function longint progress();
       return -1;
     endfunction
-    virtual function int call_inside(int h, int outer, int rid);
-      refuse("call_inside");
-      return -1;
-    endfunction
     virtual function int new_obj(string type_name, int parent);
       refuse("new_obj");
       return 0;
@@ -162,6 +158,10 @@
     endfunction
     virtual function int fresh();
       refuse("fresh");
+      return -1;
+    endfunction
+    virtual function int share_tree(int on);
+      refuse("share_tree");
       return -1;
     endfunction
     virtual function string message_next(output int sev);

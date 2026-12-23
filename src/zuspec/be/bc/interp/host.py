@@ -816,6 +816,10 @@ class CallTable:
         self.tree = None
         #: ids of the private copies not freed yet (:meth:`private_tree`)
         self._private: set = set()
+        #: every call runs on the initial tree itself, so what one writes the
+        #: next reads (host-abi.md "Scenario lifecycle", ``share_tree``): for
+        #: a test runner, whose set-up, test and check counts are one run
+        self.share_tree = False
         #: function calls :meth:`start_function` made, not yet adopted
         self.adopt: List[HostCall] = []
         #: (call, request, host thread) a sync loop is serving, innermost last
@@ -851,10 +855,10 @@ class CallTable:
 
     def private_tree(self):
         """A private copy of the initial tree, freed when the last call on
-        it ends (:meth:`drop`)."""
+        it ends (:meth:`drop`); with ``share_tree``, the initial tree."""
         tree = self.initial()
-        if tree is None:
-            return None
+        if tree is None or self.share_tree:
+            return tree
         copy = self.vm.model.components.copy_obj(tree, self.vm.heap)
         self._private.add(id(copy))
         return copy
@@ -871,9 +875,12 @@ class CallTable:
         scenario's; with none, a private copy of the initial tree; with
         several, an error that lists them. A traversal is live from when it
         is made until it is over. A handler construction calls runs on the
-        tree under construction."""
+        tree under construction; with ``share_tree``, every function runs on
+        the initial tree."""
         if self.running and self.running[-1]._constructing:
             return self.running[-1].root.cobj, None
+        if self.share_tree:
+            return self.initial(), None
         live = [c for c in self.calls if c.traversal and not c.over]
         if len(live) > 1:
             raise HostStateError(

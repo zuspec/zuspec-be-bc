@@ -54,12 +54,6 @@ package zsp_rt_bc_pkg;
       );
 
       pure virtual function string fatal();
-      pure virtual function int call_inside(
-          input int h,
-          input int outer,
-          input int rid
-      );
-
       pure virtual function int new_obj(
           input string type_name,
           input int parent
@@ -104,6 +98,7 @@ package zsp_rt_bc_pkg;
       pure virtual function int event_id(input string path);
       pure virtual function string string_at(input int idx);
       pure virtual function string api_check(input string spec);
+      pure virtual function int share_tree(input int on);
       pure virtual function int message_level();
       pure virtual function string test_name(input int i);
       pure virtual function string test_expect(input int i);
@@ -311,19 +306,6 @@ package zsp_rt_bc_pkg;
           pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(0);
           __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "fatal", __args);
           __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
-          pyhdl_if::PyGILState_Release(state);
-          return __ret;
-      endfunction
-      virtual function int call_inside(input int h, input int outer, input int rid);
-          pyhdl_if::PyObject __res;
-          int __ret;
-          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
-          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(3);
-          void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyLong_FromLong(longint'(h))));
-          void'(pyhdl_if::PyTuple_SetItem(__args, 1, pyhdl_if::PyLong_FromLong(longint'(outer))));
-          void'(pyhdl_if::PyTuple_SetItem(__args, 2, pyhdl_if::PyLong_FromLong(longint'(rid))));
-          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "call_inside", __args);
-          __ret = int'(pyhdl_if::PyLong_AsLong(__res));
           pyhdl_if::PyGILState_Release(state);
           return __ret;
       endfunction
@@ -578,6 +560,17 @@ package zsp_rt_bc_pkg;
           void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyUnicode_FromString(spec)));
           __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "api_check", __args);
           __ret = pyhdl_if::PyUnicode_AsUTF8(__res);
+          pyhdl_if::PyGILState_Release(state);
+          return __ret;
+      endfunction
+      virtual function int share_tree(input int on);
+          pyhdl_if::PyObject __res;
+          int __ret;
+          pyhdl_if::PyGILState_STATE state = pyhdl_if::PyGILState_Ensure();
+          pyhdl_if::PyObject __args = pyhdl_if::PyTuple_New(1);
+          void'(pyhdl_if::PyTuple_SetItem(__args, 0, pyhdl_if::PyLong_FromLong(longint'(on))));
+          __res = pyhdl_if::pyhdl_if_invokePyFunc(m_obj, "share_tree", __args);
+          __ret = int'(pyhdl_if::PyLong_AsLong(__res));
           pyhdl_if::PyGILState_Release(state);
           return __ret;
       endfunction
@@ -1308,11 +1301,6 @@ package zsp_rt_bc_pkg;
       return py.progress();
     endfunction
 
-    virtual function int call_inside(int h, int outer, int rid);
-      sync();
-      return py.call_inside(h, outer, rid);
-    endfunction
-
     virtual function int new_obj(string type_name, int parent);
       sync();
       return py.new_obj(type_name, parent);
@@ -1457,6 +1445,11 @@ package zsp_rt_bc_pkg;
       result_c.delete();
       sync();
       return py.fresh();
+    endfunction
+
+    virtual function int share_tree(int on);
+      sync();
+      return py.share_tree(on);
     endfunction
 
     virtual function string message_next(output int sev);

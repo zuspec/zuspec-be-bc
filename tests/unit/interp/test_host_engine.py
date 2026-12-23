@@ -518,6 +518,31 @@ def test_a_function_runs_on_the_one_live_scenario(start):
     assert fn().root.cobj is a.root.cobj
 
 
+def test_share_tree_keeps_writes_from_one_call_to_the_next():
+    # a test runner's: set-up, the test and tear-down on the initial tree
+    vm, t, root, _ = _scenarios()
+    init = vm.cobj
+    t.share_tree = True
+    f = t.call(root, "bump")
+    assert f.run().status == REQS and _answer(f) == 80 and f.run().status == DONE
+    o = t.new("W", root)
+    a = t.call(o)
+    assert a.root.cobj is init
+    assert a.run().status == REQS and _answer(a) == 81
+    # a function does not ask which scenario it is for
+    b = t.call(t.new("W", root))
+    f = t.start_function("C::bump")
+    assert f.run().status == REQS and _answer(f) == 91
+    for c in (a, b, f):
+        c.end()
+    assert vm.cobj is init and init.get_field(0) == 91   # not freed
+    t.share_tree = False
+    a = t.call(t.new("W", root))
+    assert a.root.cobj is not init
+    assert a.run().status == REQS and _answer(a) == 92 and a.run().status == DONE
+    assert init.get_field(0) == 91
+
+
 def test_a_failed_scenario_ends_only_the_calls_into_it():
     vm, t, root, _ = _scenarios()
     rec = _Rec()
