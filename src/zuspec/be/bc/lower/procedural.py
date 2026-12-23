@@ -4827,15 +4827,30 @@ def _get_context(ctx: CoroCtx, e, of: Union[str, CompCtx]) -> int:
             _runtime_error(ctx, "get_context() of a null executor reference")
             _patch(ctx, brz, len(ctx.code))
     else:
-        frame = _frame_instance(ctx, e, "get_context() of an executor instance")
-        rows = [i.id for i in exec_rows(ctx.lowerer)]
-        if frame is None or frame.id + of.inst not in rows:
-            raise LoweringError("get_context() of an executor instance bc cannot "
-                                "resolve here", loc=_loc(e))
-        x = _const(ctx, rows.index(frame.id + of.inst))
+        x = _const(ctx, _exec_row_of(ctx, e, of))
     rd = ctx.new_reg()
     ctx.emit(Op.EXEC_CTX, (rd, x), src_ref=ctx.cur_src_ref)
     return rd
+
+
+def _exec_row_of(ctx: CoroCtx, e, of: CompCtx) -> int:
+    """The EXEC row of the executor instance *of*. An executor that is the
+    only one of its type is known wherever the code runs (a function's called
+    form or entry serves every instance of its component type, so its frame's
+    instance is not static); else the frame's instance must be static."""
+    rows = exec_rows(ctx.lowerer)
+    same = [k for k, i in enumerate(rows)
+            if ctx.lowerer.comps.is_a(i.type_qname, of.type_qname)]
+    if len(same) == 1:
+        return same[0]
+    frame = _frame_instance(ctx, e, "get_context() of an executor instance")
+    ids = [i.id for i in rows]
+    if frame is None or frame.id + of.inst not in ids:
+        raise LoweringError(f"get_context() of an executor instance of "
+                            f"{of.type_qname!r}, which has {len(same)} instances: "
+                            f"bc cannot tell yet which one this function runs for; "
+                            f"executor().get_context() works here", loc=_loc(e))
+    return ids.index(frame.id + of.inst)
 
 
 def _exec_handle_fns(ctx: CoroCtx, e, name: str, t: T) -> list:

@@ -645,7 +645,10 @@ several scenarios on one bench; these rules are ours.
   that executor's context in the scenario that asks, so for `executor()` the
   one the thread's own requests carry. The opcode is `EXEC_CTX`. As a target
   function it is refused in solve code and construction; a null reference is
-  a run-time error.
+  a run-time error. An exported function serves every instance of its
+  component type, so one that names an executor instance (a bare
+  `get_context()` in an executor's function too) is refused when several
+  executors have that type.
 - **The value** is `call_id << 32 | (executor + 1)`, with the low half 0 for
   no executor: call ids are not reused, so neither are contexts. Hosts must
   not take it apart.
