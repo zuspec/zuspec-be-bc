@@ -28,7 +28,7 @@
 // (`add_listener`). A fatal error -- the engine cannot go on -- ends the
 // simulation (`$fatal`) unless a listener is registered.
 
-  localparam int ZSP_RT_BC_ABI_VERSION = 2;
+  localparam int ZSP_RT_BC_ABI_VERSION = 3;
 
   // `run` result.
   typedef enum int {

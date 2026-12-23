@@ -1,7 +1,7 @@
 # Engine host ABI
 
 Status: **pssc P3.1a (spec; pyvm seam P3.1b); request model revised in pssc
-full-PSS plan F5.1** · Version `ZBRT_ABI_VERSION = 2` (engines move to it in
+full-PSS plan F5.1** · Version `ZBRT_ABI_VERSION = 3` (engines move to it in
 F5.2 (pyvm) and F5.2b (C); until then they return 1 and keep one request per
 call, `ACCESS`/`IMPORT` statuses, and `zbrt_request`) · Authority: this file, then `zuspec.be.bc.interp` (pyvm) and `zuspec-rt-eng`
 (native) · Companion to the pssc design (`pss-test-debug-env-design.md` §8.4,
@@ -42,15 +42,15 @@ pyvm does today (FIFO ready order, [determinism.md](determinism.md)).
 ## Calls
 
 ```c
-int           zbrt_abi_version(void);                     /* 2 */
+int           zbrt_abi_version(void);                     /* 3 */
 zbrt_t      *zbrt_load(const uint8_t *img, size_t len, const char *opts);
 int           zbrt_construct(zbrt_t *e, const char *root_type,
                               const uint8_t *args, size_t len);
 int           zbrt_fresh(zbrt_t *e, const char *root_type);
 zbrt_call_t *zbrt_call_start(zbrt_t *e, const char *entry, const char *comp_path,
-                               const uint8_t *args, size_t len, uint64_t seed);
+                               const uint8_t *args, size_t len, uint64_t seed, uint64_t ctx);
 zbrt_call_t *zbrt_call_start_obj(zbrt_t *e, const char *entry, const char *comp_path,
-                                   const uint8_t *args, size_t len, uint64_t seed,
+                                   const uint8_t *args, size_t len, uint64_t seed, uint64_t ctx,
                                    uint64_t *slots, uint32_t n_slots);
 int           zbrt_run(zbrt_call_t *h);                  /* → status below */
 const zbrt_req_t *zbrt_take(zbrt_call_t *h);            /* next new request, or NULL */
@@ -642,11 +642,18 @@ several scenarios on one bench; these rules are ours.
 - **The value** is `call_id << 32 | (executor + 1)`, with the low half 0 for
   no executor: call ids are not reused, so neither are contexts. Hosts must
   not take it apart.
-- **On pyvm** (the C engine does not have contexts yet):
-  `CallTable.call`/`start_function(..., ctx=0)`, `Request.ctx`,
+- **On pyvm:** `CallTable.call`/`start_function(..., ctx=0)`, `Request.ctx`,
   `HostCall.context(executor)`, `CallTable.is_live(ctx)`. "Inside" is known
   for a handler or provider the engine or a sync loop calls; a host that
   serves `take()`'s requests itself passes `Request.ctx`.
+- **On the C engine:** `zbrt_call_start`, `zbrt_call_start_obj` and
+  `zbrt_call_obj` take `ctx`; `zbrt_req_t.ctx`; `zbrt_call_context(h,
+  executor)` (-1 the default executor, -2 none); `zbrt_is_live(e, ctx)`.
+  "Inside" is known for a handler linked with `zbrt_link`; a host that
+  serves `zbrt_take`'s requests itself calls `zbrt_serving(e, req->ctx)`
+  before and gives the value it returned back after, or passes the context.
+  `zbrt_notify` follows the same rules for a null context. The DPI layers
+  pass null for now.
 - **A request carries the context** of the thread that made it, so a host
   can tell which scenario and executor an import or bus access belongs to.
 - **Access order** is kept per scenario and executor.
@@ -677,7 +684,7 @@ has.)
   one scenario live, made but not yet started included, it runs on that
   scenario's tree; with none, on a temporary copy of the initial tree; with
   several, it is refused with an error that lists them. That is a null
-  context; on pyvm a call can also name its scenario ([Contexts](#contexts)).
+  context; a function call can also name its scenario ([Contexts](#contexts)).
 - **Calls interact only within a scenario**, through its component state and
   channels. A copy is freed when its scenario and every function call on it
   have ended.
@@ -1124,7 +1131,8 @@ still records the dependency.
 
 ## Versioning
 
-`zbrt_abi_version()` returns 2 (version 2 replaced the one-request-per-call
+`zbrt_abi_version()` returns 3 (version 3 added contexts to calls and
+requests; version 2 replaced the one-request-per-call
 model of version 1, with no version-1 mode). A new status, request field or notify kind
 adds a minor feature the host checks for; a change to an existing call's
 meaning raises the version. `zsp_rt_bc_pkg` refuses an engine of any other
